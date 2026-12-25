@@ -93,7 +93,8 @@ describe.skipIf(HostProcess.Platform.defaultValue() !== "linux")("installer feed
     const root = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-install-feed-"));
     const target = NodePath.join(root, "home/runtime/versions", version);
     const server = NodeHttp.createServer((request, response) => {
-      if (request.url === "/desktop/latest-linux.yml") {
+      // latest-linux.yml, or latest-linux-arm64.yml on an arm64 machine.
+      if (/^\/desktop\/latest-linux(-arm64)?\.yml$/.test(request.url ?? "")) {
         return response.end(`version: ${version}\nfiles: []\n`);
       }
       response.writeHead(404).end();

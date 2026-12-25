@@ -90,9 +90,19 @@ chmod 755 /tmp/plain
 node apps/web/node_modules/playwright/cli.js install --only-shell chromium      # some server tests
 node apps/web/node_modules/playwright/cli.js install-deps chromium              # drive a browser
 
-/tmp/plain vp run --filter <package> test      # every package that has tests, one at a time, but these two:
+# Every package that has tests, one at a time, but the web client and the server:
+packages=$(vp run --json 2>/dev/null | node -p 'Object.keys(JSON.parse(require("fs").readFileSync(0)).tasks)
+  .filter((task) => task.endsWith("#test") && !/^apps\/(server|web)#/.test(task))
+  .map((task) => task.slice(0, -"#test".length)).join("\n")')
+for package in $packages; do
+  log=/tmp/test-${package//\//-}.log
+  /tmp/plain vp run --no-cache --filter "./$package" test > "$log" 2>&1 && echo "ok $package" ||
+    { echo "FAILED $package"; grep -aE 'FAIL|Tests ' "$log"; }
+done
 (cd apps/web && /tmp/plain vp test run --project unit)
 ```
+
+The list comes from `vp run --json`, not from the `test` scripts of each `package.json`: the largest packages' tests are tasks of their `vite.config.ts`. And it is a loop, since one `vp run` for all of them stops at the first package that fails.
 
 Of `@t3tools/web` that is the unit tests. Its browser tests take a quarter of an hour of every CPU here and then time out; upstream's CI runs them. Say in the report that they were not run.
 

@@ -32,6 +32,15 @@ describe("continueComposerTrigger", () => {
     );
   });
 
+  it("searches thread titles and content across words typed after the @", () => {
+    expect(typeSequence("check @fix", "check @fix ", "check @fix auth").at(-1)).toMatchObject({
+      kind: "path",
+      query: "fix auth",
+      rangeStart: 6,
+      rangeEnd: "check @fix auth".length,
+    });
+  });
+
   it("does not reopen an old @ after the caret moves away", () => {
     const text = "Check @Foreign and more";
     const trigger = continueComposerTrigger({ previous: null, text, cursor: 14 });

@@ -303,6 +303,8 @@ export function useComposerMenuItems({
     machine: environmentMachines.get(identity.environmentId) ?? ("server" as const),
   }));
 
+  // Message-body and stored-session hits matched the query on the server, not by name.
+  const serverSearchHits = new Set<ComposerCommandItem>();
   const results = ((): ComposerCommandItem[] => {
     if (!composerTrigger) return [];
     if (composerTrigger.kind === "path") {
@@ -416,6 +418,7 @@ export function useComposerMenuItems({
           });
         }
       }
+      for (const item of [...contentThreadItems, ...storedSessionItems]) serverSearchHits.add(item);
       return [
         ...titleThreadItems,
         ...contentThreadItems,
@@ -665,11 +668,16 @@ export function useComposerMenuItems({
     }
     return [];
   })();
-  const { items, trigger: settledTrigger } = settleComposerSearch({
+  const settled = settleComposerSearch({
     trigger: composerTrigger,
-    results,
+    results: results.filter((item) => !serverSearchHits.has(item)),
     isPending: workspaceEntries.isPending || isThreadSearchPending,
   });
+  const settledTrigger = settled.trigger;
+  const items =
+    settledTrigger === null
+      ? settled.items
+      : results.filter((item) => serverSearchHits.has(item) || settled.items.includes(item));
   const isLoading =
     (composerTriggerKind === "path" &&
       (workspaceEntries.isPending || threadSearch.isPending || sbxSessionSearch.isPending)) ||

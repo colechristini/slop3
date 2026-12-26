@@ -190,5 +190,9 @@
   "faa027021d9b688c": "Una nueva versión de S3 Code está lista para instalarse.",
   "1e993f8d56f47e9e": ["S3 Code ", ["version"], " está listo para instalarse."],
   "e8c861dd848ae64a": "S3 Code se reiniciará para instalarla. Las tareas en ejecución se interrumpirán.",
-  "33fb694cd840da31": "S3 Code cargará esta interfaz al iniciarse. Puedes volver a la anterior desde Ver."
+  "33fb694cd840da31": "S3 Code cargará esta interfaz al iniciarse. Puedes volver a la anterior desde Ver.",
+  "e7526290d42a763c": ["Abrir ", ["appName"]],
+  "ef38662af2745542": "Desactivar y abrir",
+  "98f22d2462790e6b": "¿Desactivar el entorno local?",
+  "50453b00fab6bf23": "El servicio en segundo plano ya está en ejecución, así que S3 Code no puede iniciar su propio servidor. El servicio seguirá en ejecución y puedes conectarte a él en Ajustes → Entornos."
 }

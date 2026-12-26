@@ -190,5 +190,9 @@
   "faa027021d9b688c": "Nowa wersja S3 Code jest gotowa do instalacji.",
   "1e993f8d56f47e9e": ["S3 Code ", ["version"], " jest gotowy do instalacji."],
   "e8c861dd848ae64a": "S3 Code uruchomi się ponownie, aby ją zainstalować. Wszystkie uruchomione zadania zostaną przerwane.",
-  "33fb694cd840da31": "S3 Code wczyta ten interfejs przy uruchomieniu. W każdej chwili możesz wrócić do wbudowanego interfejsu w menu Widok."
+  "33fb694cd840da31": "S3 Code wczyta ten interfejs przy uruchomieniu. W każdej chwili możesz wrócić do wbudowanego interfejsu w menu Widok.",
+  "e7526290d42a763c": ["Otwórz ", ["appName"]],
+  "ef38662af2745542": "Wyłącz i otwórz",
+  "98f22d2462790e6b": "Wyłączyć środowisko lokalne?",
+  "50453b00fab6bf23": "Usługa w tle już działa, więc S3 Code nie może uruchomić własnego serwera. Usługa będzie nadal działać i możesz się z nią połączyć w sekcji Ustawienia → Środowiska."
 }

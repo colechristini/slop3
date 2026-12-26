@@ -190,5 +190,9 @@
   "faa027021d9b688c": "A new version of S3 Code is ready to install.",
   "1e993f8d56f47e9e": ["S3 Code ", ["version"], " is ready to install."],
   "e8c861dd848ae64a": "S3 Code will restart to install it. Any running tasks will be interrupted.",
-  "33fb694cd840da31": "S3 Code will load this frontend at startup. Switch back anytime from View."
+  "33fb694cd840da31": "S3 Code will load this frontend at startup. Switch back anytime from View.",
+  "e7526290d42a763c": ["Open ", ["appName"]],
+  "ef38662af2745542": "Turn off and open",
+  "98f22d2462790e6b": "Turn off local environment?",
+  "50453b00fab6bf23": "The background service is already running, so S3 Code can't start its own server. The service keeps running, and you can connect to it in Settings → Environments."
 }

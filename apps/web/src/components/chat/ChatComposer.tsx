@@ -383,6 +383,7 @@ import {
   readEnvironmentScope,
   readPreparedConnection,
   useEnvironmentScope,
+  useEnvironmentScopeDenied,
   usePreparedConnection,
 } from "../../state/session";
 import type { ReviewCommentContext } from "../../reviewCommentContext";
@@ -2403,9 +2404,12 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   };
   const readComposerSnapshotStable = useStableCallback(readComposerSnapshot);
 
+  const operateThreadDenied = useEnvironmentScopeDenied(
+    environmentId,
+    AuthOrchestrationOperateScope,
+  );
   const dictationDisabled =
-    !canOperateThread ||
-    environmentUnavailable !== null ||
+    operateThreadDenied ||
     projectSelectionRequired ||
     isComposerApprovalState ||
     activePendingIsResponding ||
@@ -3011,7 +3015,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
 
   const shouldBlurMobileComposerOnSubmit = () => {
     if (!isSoftwareKeyboardOpen) return false;
-    if (isSendBusy || submissionBlocked || environmentUnavailable !== null || phase === "running") {
+    if (isSendBusy || submissionBlocked || effectiveEnvironmentUnavailable || phase === "running") {
       return false;
     }
     if (activePendingProgress) {

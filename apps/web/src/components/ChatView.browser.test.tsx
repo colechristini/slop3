@@ -1,4 +1,5 @@
 import { recordServerClock } from "@t3tools/client-runtime/clock";
+import { VOICE_AUDIO_GRANT_STORAGE_KEY } from "@t3tools/client-runtime/voice-input";
 import {
   BearerConnectionCredential,
   BearerConnectionProfile,
@@ -82,6 +83,7 @@ import {
 } from "~/components/chat/preparingComposerImages";
 import { buildAskAboutPullRequestHandoff } from "~/components/pullRequest/pullRequestDetail.logic";
 import { writeHandoffToComposer } from "~/components/pullRequest/usePullRequestActions";
+import { chooseAudioDestination } from "~/speech/voiceConsent";
 import { openThreadPopout, threadPopoutWindow } from "~/threadPopoutStore";
 import {
   CLAUDE_PROVIDER,
@@ -375,11 +377,14 @@ it("suppresses stale cached running state on an asleep sandbox whose shell settl
     ],
   };
 
-  using _environment = installFakeEnvironment([staleThread]);
+  using _environment = installFakeEnvironment([staleThread], {
+    capabilities: { cloudVoiceTranscription: true },
+  });
   __setClientSettingsForTests({
     ...DEFAULT_CLIENT_SETTINGS,
     onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
   });
+  chooseAudioDestination({ kind: "cloud", environmentId: ENVIRONMENT_ID, provider: "openai" });
   using _sandboxStatus = answerRpc(WS_METHODS.sandboxStatus, () =>
     Effect.succeed({
       available: true,
@@ -458,6 +463,7 @@ it("suppresses stale cached running state on an asleep sandbox whose shell settl
     await expect
       .element(page.getByRole("button", { name: "Wake sandbox", exact: true }))
       .toBeVisible();
+    await expect.element(page.getByRole("button", { name: "Start voice input" })).toBeEnabled();
     await expect.element(page.getByText("Finished checking.")).toBeVisible();
     await expect.element(page.getByText("Finished before sandbox slept")).toBeVisible();
     await expect
@@ -465,6 +471,7 @@ it("suppresses stale cached running state on an asleep sandbox whose shell settl
       .not.toBeInTheDocument();
     await expect.element(page.getByText("Thinking")).not.toBeInTheDocument();
   } finally {
+    window.localStorage.removeItem(VOICE_AUDIO_GRANT_STORAGE_KEY);
     await act(async () => {
       await runAtomCommand(appAtomRegistry, environmentCatalog.remove, sandboxEnvId);
     });

@@ -130,6 +130,58 @@ describe("htmlRenderCache", () => {
     expect(fetchSpy).toHaveBeenCalledTimes(1);
   });
 
+  it("joins an in-flight cacheFromUrl fetch from get and returns null if cleared", async () => {
+    const { storage } = makeStorageFixture();
+    let releaseFirst!: () => void;
+    const startedFirst = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    let resolveFirst!: (value: { readonly html: string; readonly bytes: number } | null) => void;
+    let releaseSecond!: () => void;
+    const startedSecond = new Promise<void>((resolve) => {
+      releaseSecond = resolve;
+    });
+    let resolveSecond!: (value: { readonly html: string; readonly bytes: number } | null) => void;
+    const load = vi.fn((url: string) => {
+      if (url.includes("first")) {
+        return new Promise<{ readonly html: string; readonly bytes: number } | null>((resolve) => {
+          resolveFirst = resolve;
+          releaseFirst();
+        });
+      }
+      return new Promise<{ readonly html: string; readonly bytes: number } | null>((resolve) => {
+        resolveSecond = resolve;
+        releaseSecond();
+      });
+    });
+    const cache = createHtmlRenderCache({ storage, load });
+
+    const firstFetch = cache.cacheFromUrl(
+      { environmentId: envA, attachmentId: "inflight-1" },
+      "https://a.test/first",
+    );
+    await startedFirst;
+    const firstGet = cache.get({ environmentId: envA, attachmentId: "inflight-1" });
+    await Promise.resolve();
+    resolveFirst({ html: VALID_HTML, bytes: VALID_HTML.length });
+    expect(await firstFetch).toBe(VALID_HTML);
+    expect(await firstGet).toBe(VALID_HTML);
+    expect(load).toHaveBeenCalledTimes(1);
+
+    const secondFetch = cache.cacheFromUrl(
+      { environmentId: envA, attachmentId: "inflight-2" },
+      "https://a.test/second",
+    );
+    await startedSecond;
+    const secondGet = cache.get({ environmentId: envA, attachmentId: "inflight-2" });
+    await Promise.resolve();
+    const clearing = cache.clearEnvironment(envA);
+    resolveSecond({ html: VALID_HTML, bytes: VALID_HTML.length });
+    await clearing;
+    expect(await secondFetch).toBeNull();
+    expect(await secondGet).toBeNull();
+  });
+
   it("rejects non-HTML, login/error pages without bootstrap, and oversized responses", async () => {
     const loader = createHtmlRenderLoader({
       fetch: async (input) => {

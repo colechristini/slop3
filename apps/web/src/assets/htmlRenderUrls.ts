@@ -6,6 +6,7 @@ import {
 } from "@t3tools/shared/htmlRender";
 import * as Atom from "effect/reactivity/Atom";
 
+import { environmentPresentations } from "~/state/presentation";
 import { environmentSession } from "~/state/session";
 
 import { htmlRenderCache } from "./htmlRenderCache";
@@ -15,6 +16,7 @@ export const htmlRenderDocumentAtom = createHtmlRenderDocumentAtomFamily({
   cache: htmlRenderCache,
   createUrl: longLivedAssetUrl,
   preparedConnection: environmentSession.preparedConnectionValueAtom,
+  connectionPhase: environmentPresentations.connectionPhaseAtom,
 });
 
 const parseHtmlRenderBlobKey = (key: string) =>

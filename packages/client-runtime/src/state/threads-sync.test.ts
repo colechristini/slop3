@@ -327,6 +327,8 @@ const makeHarness = Effect.fn("TestEnvironmentThreads.makeHarness")(function* (o
     Effect.forkScoped,
   );
 
+  const registryEntries = yield* SubscriptionRef.make(new Map([[TARGET.environmentId, {}]]));
+
   return {
     threadState,
     loadWork: (anchorId: string) =>
@@ -346,10 +348,12 @@ const makeHarness = Effect.fn("TestEnvironmentThreads.makeHarness")(function* (o
     saveLatestThreadPage: (unheld: () => boolean) =>
       saveLatestThreadPage(THREAD_ID, unheld, { cache, snapshotLoader, historyGap: false }).pipe(
         Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+        Effect.provideService(HtmlRenderCacheService, options?.htmlRenderCache ?? null),
       ),
+    registryEntries,
     /** The service over this harness's connection, as the one registered environment. */
     threads: Effect.gen(function* () {
-      const entries = yield* SubscriptionRef.make(new Map([[TARGET.environmentId, {}]]));
+      const entries = registryEntries;
       const registry = {
         entries,
         run: (_environmentId: EnvironmentId, effect: Effect.Effect<unknown>) =>
@@ -363,6 +367,7 @@ const makeHarness = Effect.fn("TestEnvironmentThreads.makeHarness")(function* (o
             Layer.mergeAll(
               Layer.succeed(EnvironmentRegistry.EnvironmentRegistry, registry),
               Layer.succeed(Persistence.EnvironmentCacheStore, cache),
+              Layer.succeed(HtmlRenderCacheService, options?.htmlRenderCache ?? null),
               Layer.succeed(ThreadSnapshotLoader.ThreadSnapshotLoader, snapshotLoader),
               Layer.succeed(ThreadHistoryController.ThreadHistoryController, historyController),
             ),
@@ -2974,6 +2979,314 @@ describe("EnvironmentThreads", () => {
         },
       });
       expect(yield* Queue.take(putQueue)).toBe("att-live");
+    }),
+  );
+
+  it.effect("prefetches html_render attachments from saveLatestPage", () =>
+    Effect.gen(function* () {
+      const validHtml =
+        '<!doctype html><html><head><style id="t3-theme"></style></head><body>ok</body></html>';
+      const putQueue = yield* Queue.unbounded<string>();
+      const renderItem = (id: string, attachmentId: string): OrchestrationV2TurnItem => ({
+        id: TurnItemId.make(id),
+        threadId: THREAD_ID,
+        runId: RunId.make("run-1"),
+        nodeId: null,
+        providerThreadId: null,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: 1,
+        status: "completed",
+        title: null,
+        startedAt: v2Now,
+        completedAt: v2Now,
+        updatedAt: v2Now,
+        type: "dynamic_tool",
+        toolName: "t3-code.html_render",
+        input: {},
+        output: { htmlRender: { attachmentId, title: "Dash", height: 240 } },
+      });
+      const ref = { environmentId: TARGET.environmentId, threadId: THREAD_ID };
+      const savedItem = renderItem("item-saved", "att-saved");
+      const savedHarness = yield* makeHarness({
+        socketSnapshots: true,
+        httpSnapshot: {
+          _tag: "present",
+          snapshot: {
+            snapshotSequence: 12,
+            projection: {
+              ...BASE_PROJECTION,
+              turnItems: [savedItem],
+              visibleTurnItems: [
+                {
+                  sourceThreadId: THREAD_ID,
+                  sourceItemId: savedItem.id,
+                  visibility: "local",
+                  position: 0,
+                  item: savedItem,
+                },
+              ],
+            },
+          },
+          history: { historyCursor: "cursor-1", hasMoreHistory: true },
+        },
+        htmlRenderCache: createHtmlRenderCache({
+          storage: {
+            get: async () => null,
+            put: async ({ attachmentId }) => {
+              Queue.offerUnsafe(putQueue, attachmentId);
+            },
+            clearEnvironment: async () => {},
+          },
+          load: async (url) => ({ html: `${validHtml}<!--${url}-->`, bytes: validHtml.length }),
+        }),
+        assetsCreateUrl: (input) => {
+          const attId = (input.resource as { attachmentId: string }).attachmentId;
+          return Effect.succeed({
+            relativeUrl: `/api/assets/tok/${attId}.html`,
+            expiresAt: 10_000_000,
+          });
+        },
+      });
+      const savedThreads = yield* savedHarness.threads;
+      yield* savedThreads.saveLatestPage(ref);
+      expect(yield* Queue.take(putQueue)).toBe("att-saved");
+    }),
+  );
+
+  it.effect(
+    "keeps in-flight html_render prefetch alive after leaving a thread until environment removal",
+    () =>
+      Effect.gen(function* () {
+        const validHtml =
+          '<!doctype html><html><head><style id="t3-theme"></style></head><body>ok</body></html>';
+        const putQueue = yield* Queue.unbounded<string>();
+        const renderItem = (id: string, attachmentId: string): OrchestrationV2TurnItem => ({
+          id: TurnItemId.make(id),
+          threadId: THREAD_ID,
+          runId: RunId.make("run-1"),
+          nodeId: null,
+          providerThreadId: null,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: 1,
+          status: "completed",
+          title: null,
+          startedAt: v2Now,
+          completedAt: v2Now,
+          updatedAt: v2Now,
+          type: "dynamic_tool",
+          toolName: "t3-code.html_render",
+          input: {},
+          output: { htmlRender: { attachmentId, title: "Dash", height: 240 } },
+        });
+        const ref = { environmentId: TARGET.environmentId, threadId: THREAD_ID };
+
+        const leaveItem = renderItem("item-leave", "att-leave");
+        const leaveMintStarted = yield* Deferred.make<void>();
+        const leaveReleaseMint = yield* Deferred.make<void>();
+        const leaveMintInterrupted = yield* Ref.make(false);
+        const leaveHarness = yield* makeHarness({
+          socketSnapshots: true,
+          streamFor: (count) =>
+            count === 1
+              ? Stream.never
+              : Stream.concat(
+                  Stream.make(
+                    synchronized(),
+                    snapshot({
+                      ...BASE_PROJECTION,
+                      turnItems: [leaveItem],
+                      visibleTurnItems: [
+                        {
+                          sourceThreadId: THREAD_ID,
+                          sourceItemId: leaveItem.id,
+                          visibility: "local",
+                          position: 0,
+                          item: leaveItem,
+                        },
+                      ],
+                    }),
+                  ),
+                  Stream.never,
+                ),
+          htmlRenderCache: createHtmlRenderCache({
+            storage: {
+              get: async () => null,
+              put: async ({ attachmentId }) => {
+                Queue.offerUnsafe(putQueue, attachmentId);
+              },
+              clearEnvironment: async () => {},
+            },
+            load: async (url) => ({ html: `${validHtml}<!--${url}-->`, bytes: validHtml.length }),
+          }),
+          assetsCreateUrl: (input) => {
+            const attId = (input.resource as { attachmentId: string }).attachmentId;
+            return Deferred.succeed(leaveMintStarted, undefined).pipe(
+              Effect.andThen(Deferred.await(leaveReleaseMint)),
+              Effect.as({
+                relativeUrl: `/api/assets/tok/${attId}.html`,
+                expiresAt: 10_000_000,
+              }),
+              Effect.onInterrupt(() => Ref.set(leaveMintInterrupted, true)),
+            );
+          },
+        });
+        const leaveThreads = yield* leaveHarness.threads;
+        yield* awaitSubscriptionCount(leaveHarness, 1);
+        const readerScope = yield* Scope.make();
+        yield* leaveThreads.changes(ref).pipe(Stream.runDrain, Effect.forkIn(readerScope));
+        yield* Deferred.await(leaveMintStarted);
+        yield* Scope.close(readerScope, Exit.void);
+        yield* Effect.yieldNow;
+        expect(yield* Ref.get(leaveMintInterrupted)).toBe(false);
+        yield* Deferred.succeed(leaveReleaseMint, undefined);
+        expect(yield* Queue.take(putQueue)).toBe("att-leave");
+
+        const removeItem = renderItem("item-remove", "att-remove");
+        const removeMintStarted = yield* Deferred.make<void>();
+        const removeMintInterrupted = yield* Deferred.make<true>();
+        const removeHarness = yield* makeHarness({
+          socketSnapshots: true,
+          httpSnapshot: {
+            _tag: "present",
+            snapshot: {
+              snapshotSequence: 13,
+              projection: {
+                ...BASE_PROJECTION,
+                turnItems: [removeItem],
+                visibleTurnItems: [
+                  {
+                    sourceThreadId: THREAD_ID,
+                    sourceItemId: removeItem.id,
+                    visibility: "local",
+                    position: 0,
+                    item: removeItem,
+                  },
+                ],
+              },
+            },
+            history: { historyCursor: "cursor-2", hasMoreHistory: true },
+          },
+          htmlRenderCache: createHtmlRenderCache({
+            storage: {
+              get: async () => null,
+              put: async ({ attachmentId }) => {
+                Queue.offerUnsafe(putQueue, attachmentId);
+              },
+              clearEnvironment: async () => {},
+            },
+            load: async () => ({ html: validHtml, bytes: validHtml.length }),
+          }),
+          assetsCreateUrl: () =>
+            Deferred.succeed(removeMintStarted, undefined).pipe(
+              Effect.andThen(Effect.never),
+              Effect.onInterrupt(() => Deferred.succeed(removeMintInterrupted, true)),
+            ),
+        });
+        const removeThreads = yield* removeHarness.threads;
+        yield* removeThreads.saveLatestPage(ref);
+        yield* Deferred.await(removeMintStarted);
+        yield* SubscriptionRef.set(removeHarness.registryEntries, new Map());
+        expect(yield* Deferred.await(removeMintInterrupted)).toBe(true);
+      }),
+  );
+
+  it.effect("retries a transient html_render prefetch failure while connected", () =>
+    Effect.gen(function* () {
+      const validHtml =
+        '<!doctype html><html><head><style id="t3-theme"></style></head><body>ok</body></html>';
+      const putQueue = yield* Queue.unbounded<string>();
+      const firstFailed = yield* Deferred.make<void>();
+      let loadCalls = 0;
+      const htmlRenderCache = createHtmlRenderCache({
+        storage: {
+          get: async () => null,
+          put: async ({ attachmentId }) => {
+            Queue.offerUnsafe(putQueue, attachmentId);
+          },
+          clearEnvironment: async () => {},
+        },
+        load: async () => {
+          loadCalls += 1;
+          if (loadCalls === 1) {
+            Deferred.doneUnsafe(firstFailed, Effect.void);
+            return null;
+          }
+          return { html: validHtml, bytes: validHtml.length };
+        },
+      });
+      const retryItem: OrchestrationV2TurnItem = {
+        id: TurnItemId.make("item-retry"),
+        threadId: THREAD_ID,
+        runId: RunId.make("run-1"),
+        nodeId: null,
+        providerThreadId: null,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: 1,
+        status: "completed",
+        title: null,
+        startedAt: v2Now,
+        completedAt: v2Now,
+        updatedAt: v2Now,
+        type: "dynamic_tool",
+        toolName: "t3-code.html_render",
+        input: {},
+        output: { htmlRender: { attachmentId: "att-retry", title: "Retry", height: 240 } },
+      };
+      const harness = yield* makeHarness({
+        socketSnapshots: true,
+        httpSnapshot: {
+          _tag: "present",
+          snapshot: {
+            snapshotSequence: 14,
+            projection: {
+              ...BASE_PROJECTION,
+              turnItems: [retryItem],
+              visibleTurnItems: [
+                {
+                  sourceThreadId: THREAD_ID,
+                  sourceItemId: retryItem.id,
+                  visibility: "local",
+                  position: 0,
+                  item: retryItem,
+                },
+              ],
+            },
+          },
+          history: { historyCursor: "cursor-3", hasMoreHistory: true },
+        },
+        htmlRenderCache,
+        assetsCreateUrl: () =>
+          Effect.succeed({
+            relativeUrl: "/api/assets/tok/att-retry.html",
+            expiresAt: 10_000_000,
+          }),
+      });
+      yield* SubscriptionRef.set(harness.supervisorState, {
+        ...AVAILABLE_CONNECTION_STATE,
+        phase: "connected" as const,
+      });
+      const threads = yield* harness.threads;
+      yield* threads.saveLatestPage({ environmentId: TARGET.environmentId, threadId: THREAD_ID });
+      yield* Deferred.await(firstFailed);
+      yield* TestClock.testClockWith((clock) =>
+        Effect.promise(() =>
+          expect
+            .poll(() => {
+              const { timestamp, sleeps } = clock.stateUnsafe();
+              return sleeps.some(([at]) => at <= timestamp + 2_000);
+            })
+            .toBe(true),
+        ),
+      );
+      yield* TestClock.adjust("2 seconds");
+      expect(yield* Queue.take(putQueue)).toBe("att-retry");
+      expect(loadCalls).toBe(2);
     }),
   );
 });

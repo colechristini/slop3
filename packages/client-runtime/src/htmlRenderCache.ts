@@ -256,14 +256,25 @@ export function createHtmlRenderCache(input: {
       try {
         const html = await input.storage.get(target);
         if (
-          html === null ||
-          !isValidCachedHtmlRender(html) ||
-          !isRevisionCurrent(target.environmentId, startGeneration, startRevision)
+          html !== null &&
+          isValidCachedHtmlRender(html) &&
+          isRevisionCurrent(target.environmentId, startGeneration, startRevision)
         ) {
-          return null;
+          rememberInMemory(key, target.environmentId, html, utf8Encoder.encode(html).byteLength);
+          return html;
         }
-        rememberInMemory(key, target.environmentId, html, utf8Encoder.encode(html).byteLength);
-        return html;
+        const pendingFetch = inFlightFetches.get(key);
+        if (
+          pendingFetch !== undefined &&
+          isRevisionCurrent(target.environmentId, startGeneration, startRevision)
+        ) {
+          const fetched = await pendingFetch.promise;
+          return fetched !== null &&
+            isRevisionCurrent(target.environmentId, startGeneration, startRevision)
+            ? fetched
+            : null;
+        }
+        return null;
       } catch {
         return null;
       } finally {

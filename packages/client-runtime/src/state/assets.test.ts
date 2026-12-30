@@ -734,4 +734,100 @@ describe("createHtmlRenderDocumentAtomFamily", () => {
         expect(offlineState).toEqual({ _tag: "Failure" });
       }),
   );
+
+  it.effect(
+    "short-circuits uncached misses in reconnecting and available phases and recovers on wake",
+    () =>
+      Effect.gen(function* () {
+        let createUrlReads = 0;
+        const storageMap = new Map<string, string>();
+        const storage: HtmlRenderCacheStorage = {
+          get: async ({ environmentId, attachmentId }) =>
+            storageMap.get(`${environmentId}:${attachmentId}`) ?? null,
+          put: async ({ environmentId, attachmentId }, html) => {
+            storageMap.set(`${environmentId}:${attachmentId}`, html);
+          },
+          clearEnvironment: async () => {},
+        };
+        const cache = createHtmlRenderCache({
+          storage,
+          load: async () => ({ html: validHtml, bytes: validHtml.length }),
+        });
+        const phaseAtom = Atom.make<EnvironmentConnectionPhase>("reconnecting").pipe(
+          Atom.keepAlive,
+        );
+        const preparedAtom = Atom.make(Option.none<{ readonly httpBaseUrl: string }>()).pipe(
+          Atom.keepAlive,
+        );
+        const createUrl = () =>
+          Atom.make(() => {
+            createUrlReads += 1;
+            return AsyncResult.success<AssetCreateUrlResult, string>({
+              relativeUrl: "/api/assets/tok/Plot.html",
+              expiresAt: 123_456,
+            });
+          });
+        const docs = createHtmlRenderDocumentAtomFamily({
+          cache,
+          createUrl,
+          preparedConnection: () => preparedAtom,
+          connectionPhase: () => phaseAtom,
+        });
+        const registry = AtomRegistry.make();
+        yield* Effect.addFinalizer(() => Effect.sync(() => registry.dispose()));
+
+        const wakeAtom = docs({ environmentId: htmlEnv, attachmentId: "att-wake", title: "Plot" });
+        const wakeUpdates = yield* Queue.unbounded<HtmlRenderDocumentState>();
+        const releaseWake = registry.mount(wakeAtom);
+        const stopWake = registry.subscribe(
+          wakeAtom,
+          (value) => Queue.offerUnsafe(wakeUpdates, value),
+          { immediate: true },
+        );
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => {
+            stopWake();
+            releaseWake();
+          }),
+        );
+        const reconnectingState = yield* Queue.take(wakeUpdates).pipe(
+          Effect.repeat({ until: (value) => value._tag === "Failure" }),
+        );
+        expect(reconnectingState).toEqual({ _tag: "Failure" });
+        expect(createUrlReads).toBe(0);
+
+        registry.set(phaseAtom, "available");
+        const pausedAtom = docs({
+          environmentId: htmlEnv,
+          attachmentId: "att-paused",
+          title: "Paused",
+        });
+        const pausedUpdates = yield* Queue.unbounded<HtmlRenderDocumentState>();
+        const releasePaused = registry.mount(pausedAtom);
+        const stopPaused = registry.subscribe(
+          pausedAtom,
+          (value) => Queue.offerUnsafe(pausedUpdates, value),
+          { immediate: true },
+        );
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => {
+            stopPaused();
+            releasePaused();
+          }),
+        );
+        const pausedState = yield* Queue.take(pausedUpdates).pipe(
+          Effect.repeat({ until: (value) => value._tag === "Failure" }),
+        );
+        expect(pausedState).toEqual({ _tag: "Failure" });
+        expect(createUrlReads).toBe(0);
+
+        registry.set(preparedAtom, Option.some({ httpBaseUrl: "https://sandbox.test" }));
+        registry.set(phaseAtom, "connected");
+        const wokeState = yield* Queue.take(wakeUpdates).pipe(
+          Effect.repeat({ until: (value) => value._tag === "Cached" }),
+        );
+        expect(wokeState).toEqual({ _tag: "Cached", html: validHtml });
+        expect(createUrlReads).toBeGreaterThan(0);
+      }),
+  );
 });

@@ -57,7 +57,9 @@ import {
   extractHistoryItemsHtmlRenders,
   extractThreadHtmlRenders,
   htmlRenderAssetResource,
+  htmlRenderCacheKey,
   HtmlRenderCacheService,
+  type HtmlRenderCache,
 } from "../htmlRenderCache.ts";
 import { resolveAssetUrl } from "./assets.ts";
 import { runCachePersistence } from "./cachePersistence.ts";
@@ -330,6 +332,169 @@ function hasMissingPendingQuestionCard(projection: OrchestrationV2ThreadProjecti
 // One full connection attempt. A replaced supervisor never gets a session, so the wait must end.
 const BACKGROUND_SAVE_SESSION_WAIT = "90 seconds";
 
+const HTML_RENDER_PREFETCH_CONCURRENCY = 2;
+const HTML_RENDER_PREFETCH_MINT_TIMEOUT = "15 seconds";
+const HTML_RENDER_PREFETCH_RETRY_DELAY = "2 seconds";
+const HTML_RENDER_PREFETCH_MAX_ATTEMPTS = 2;
+
+type HtmlRenderPrefetchOutcome = "cached" | "disconnected" | "transient-failure";
+
+interface HtmlRenderPrefetcher {
+  readonly schedule: (
+    environmentId: EnvironmentIdType,
+    refs: ReadonlyArray<HtmlRenderReference>,
+  ) => Effect.Effect<void>;
+  readonly resetFailures: (environmentId: EnvironmentIdType) => Effect.Effect<void>;
+  readonly clearEnvironment: (environmentId: EnvironmentIdType) => Effect.Effect<void>;
+}
+
+const fetchHtmlRenderInEnvironment = Effect.fn("EnvironmentThreads.fetchHtmlRender")(function* (
+  htmlRenderCache: HtmlRenderCache,
+  ref: HtmlRenderReference,
+): Effect.fn.Return<HtmlRenderPrefetchOutcome, never, EnvironmentSupervisor.EnvironmentSupervisor> {
+  const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
+  const environmentId = supervisor.target.environmentId;
+  const existing = yield* Effect.promise(() =>
+    htmlRenderCache.get({ environmentId, attachmentId: ref.attachmentId }),
+  );
+  if (existing !== null) return "cached";
+  const prepared = yield* SubscriptionRef.get(supervisor.prepared);
+  if (Option.isNone(prepared)) return "disconnected";
+  const minted = yield* request(WS_METHODS.assetsCreateUrl, {
+    resource: htmlRenderAssetResource(ref.attachmentId, ref.title),
+  }).pipe(Effect.timeout(HTML_RENDER_PREFETCH_MINT_TIMEOUT), Effect.result);
+  if (Result.isFailure(minted)) {
+    const connState = yield* SubscriptionRef.get(supervisor.state);
+    return connectionProjectionPhase(connState) === "ready" ? "transient-failure" : "disconnected";
+  }
+  const url = resolveAssetUrl(prepared.value.httpBaseUrl, minted.success.relativeUrl);
+  if (url === null) return "transient-failure";
+  const cached = yield* Effect.promise(() =>
+    htmlRenderCache.cacheFromUrl({ environmentId, attachmentId: ref.attachmentId }, url),
+  );
+  if (cached !== null) return "cached";
+  const connState = yield* SubscriptionRef.get(supervisor.state);
+  return connectionProjectionPhase(connState) === "ready" ? "transient-failure" : "disconnected";
+});
+
+const makeHtmlRenderPrefetcher = Effect.fn("EnvironmentThreads.makeHtmlRenderPrefetcher")(
+  function* (input: {
+    readonly cache: HtmlRenderCache | null;
+    readonly scope: Scope.Scope;
+    readonly runInEnvironment: (
+      environmentId: EnvironmentIdType,
+      effect: Effect.Effect<
+        HtmlRenderPrefetchOutcome,
+        never,
+        EnvironmentSupervisor.EnvironmentSupervisor
+      >,
+    ) => Effect.Effect<HtmlRenderPrefetchOutcome>;
+  }): Effect.fn.Return<HtmlRenderPrefetcher> {
+    if (input.cache === null) {
+      return {
+        schedule: () => Effect.void,
+        resetFailures: () => Effect.void,
+        clearEnvironment: () => Effect.void,
+      };
+    }
+    const cache = input.cache;
+    const limit = yield* Semaphore.make(HTML_RENDER_PREFETCH_CONCURRENCY);
+    const inFlight = new Set<string>();
+    const exhaustedByEnv = new Map<EnvironmentIdType, Set<string>>();
+    const fibersByEnv = new Map<EnvironmentIdType, Set<Fiber.Fiber<void, never>>>();
+    const markExhausted = (environmentId: EnvironmentIdType, key: string) => {
+      let exhausted = exhaustedByEnv.get(environmentId);
+      if (exhausted === undefined) {
+        exhausted = new Set();
+        exhaustedByEnv.set(environmentId, exhausted);
+      }
+      exhausted.add(key);
+    };
+    const schedule = (environmentId: EnvironmentIdType, refs: ReadonlyArray<HtmlRenderReference>) =>
+      Effect.suspend(() => {
+        if (refs.length === 0) return Effect.void;
+        const exhausted = exhaustedByEnv.get(environmentId);
+        const toPrefetch = refs.filter((ref) => {
+          const key = htmlRenderCacheKey(environmentId, ref.attachmentId);
+          return (
+            !inFlight.has(key) &&
+            !exhausted?.has(key) &&
+            cache.peek({ environmentId, attachmentId: ref.attachmentId }) === null
+          );
+        });
+        if (toPrefetch.length === 0) return Effect.void;
+        return Effect.forEach(
+          toPrefetch,
+          (ref) =>
+            Effect.suspend(() => {
+              const key = htmlRenderCacheKey(environmentId, ref.attachmentId);
+              if (inFlight.has(key) || exhaustedByEnv.get(environmentId)?.has(key)) {
+                return Effect.void;
+              }
+              inFlight.add(key);
+              const task = Effect.gen(function* () {
+                for (let attempt = 1; attempt <= HTML_RENDER_PREFETCH_MAX_ATTEMPTS; attempt += 1) {
+                  const outcome = yield* limit.withPermits(1)(
+                    input.runInEnvironment(environmentId, fetchHtmlRenderInEnvironment(cache, ref)),
+                  );
+                  if (outcome === "cached" || outcome === "disconnected") return;
+                  if (attempt < HTML_RENDER_PREFETCH_MAX_ATTEMPTS) {
+                    yield* Effect.sleep(HTML_RENDER_PREFETCH_RETRY_DELAY);
+                  } else {
+                    markExhausted(environmentId, key);
+                  }
+                }
+              }).pipe(
+                Effect.ensuring(
+                  Effect.sync(() => {
+                    inFlight.delete(key);
+                  }),
+                ),
+                Effect.ignore,
+              );
+              return Effect.forkIn(task, input.scope).pipe(
+                Effect.tap((fiber) =>
+                  Effect.sync(() => {
+                    let fibers = fibersByEnv.get(environmentId);
+                    if (fibers === undefined) {
+                      fibers = new Set();
+                      fibersByEnv.set(environmentId, fibers);
+                    }
+                    fibers.add(fiber);
+                    fiber.addObserver(() => {
+                      inFlight.delete(key);
+                      const current = fibersByEnv.get(environmentId);
+                      if (current === undefined) return;
+                      current.delete(fiber);
+                      if (current.size === 0) fibersByEnv.delete(environmentId);
+                    });
+                  }),
+                ),
+                Effect.asVoid,
+              );
+            }),
+          { discard: true },
+        );
+      });
+    const resetFailures = (environmentId: EnvironmentIdType) =>
+      Effect.sync(() => {
+        exhaustedByEnv.delete(environmentId);
+      });
+    const clearEnvironment = (environmentId: EnvironmentIdType) =>
+      Effect.suspend(() => {
+        exhaustedByEnv.delete(environmentId);
+        const fibers = fibersByEnv.get(environmentId);
+        if (fibers === undefined || fibers.size === 0) return Effect.void;
+        fibersByEnv.delete(environmentId);
+        return Effect.forEach(fibers, Fiber.interrupt, {
+          concurrency: "unbounded",
+          discard: true,
+        });
+      });
+    return { schedule, resetFailures, clearEnvironment };
+  },
+);
+
 /**
  * Fetches the latest page of a thread this client holds no state for and saves it. It never
  * subscribes: the server counts a subscriber as a viewer and keeps the provider session loaded.
@@ -342,6 +507,7 @@ export const saveLatestThreadPage = Effect.fn("EnvironmentThreads.saveLatestThre
     readonly cache: Persistence.EnvironmentCacheStore["Service"];
     readonly snapshotLoader: ThreadSnapshotLoader.ThreadSnapshotLoader["Service"];
     readonly historyGap: boolean;
+    readonly prefetchHtmlRenders?: HtmlRenderPrefetcher;
   },
 ) {
   const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
@@ -376,11 +542,25 @@ export const saveLatestThreadPage = Effect.fn("EnvironmentThreads.saveLatestThre
     ),
     unheld,
   );
+  const htmlRenders = extractThreadHtmlRenders(result.snapshot.projection);
+  if (htmlRenders.length === 0) return;
+  if (services.prefetchHtmlRenders !== undefined) {
+    yield* services.prefetchHtmlRenders.schedule(supervisor.target.environmentId, htmlRenders);
+    return;
+  }
+  const htmlRenderCache = yield* HtmlRenderCacheService;
+  if (htmlRenderCache === null) return;
+  yield* Effect.forEach(
+    htmlRenders,
+    (ref) => fetchHtmlRenderInEnvironment(htmlRenderCache, ref).pipe(Effect.ignore),
+    { concurrency: HTML_RENDER_PREFETCH_CONCURRENCY, discard: true },
+  );
 });
 
 export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make")(function* (
   threadId: ThreadIdType,
   resumeCache?: ThreadResumeCache,
+  sharedHtmlPrefetcher?: HtmlRenderPrefetcher,
 ) {
   const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
   const cache = yield* Persistence.EnvironmentCacheStore;
@@ -639,75 +819,16 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
     }),
   );
 
-  const prefetchedHtmlRenders = new Set<string>();
-  const htmlPrefetchLimit = yield* Semaphore.make(2);
-  const scheduleHtmlRenderPrefetch = (refs: ReadonlyArray<HtmlRenderReference>) => {
-    if (htmlRenderCache === null || refs.length === 0) return Effect.void;
-    const toPrefetch = refs.filter(
-      (ref) =>
-        !prefetchedHtmlRenders.has(ref.attachmentId) &&
-        htmlRenderCache.peek({ environmentId, attachmentId: ref.attachmentId }) === null,
-    );
-    if (toPrefetch.length === 0) return Effect.void;
-    return Effect.forEach(
-      toPrefetch,
-      (ref) => {
-        prefetchedHtmlRenders.add(ref.attachmentId);
-        return htmlPrefetchLimit
-          .withPermits(1)(
-            Effect.gen(function* () {
-              const existing = yield* Effect.promise(() =>
-                htmlRenderCache.get({ environmentId, attachmentId: ref.attachmentId }),
-              );
-              if (existing !== null) return;
-              const prepared = yield* SubscriptionRef.get(supervisor.prepared);
-              if (Option.isNone(prepared)) {
-                prefetchedHtmlRenders.delete(ref.attachmentId);
-                return;
-              }
-              const minted = yield* request(WS_METHODS.assetsCreateUrl, {
-                resource: htmlRenderAssetResource(ref.attachmentId, ref.title),
-              }).pipe(
-                Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
-                Effect.timeout("15 seconds"),
-                Effect.result,
-              );
-              if (Result.isFailure(minted)) {
-                prefetchedHtmlRenders.delete(ref.attachmentId);
-                return;
-              }
-              const url = resolveAssetUrl(prepared.value.httpBaseUrl, minted.success.relativeUrl);
-              if (url === null) {
-                prefetchedHtmlRenders.delete(ref.attachmentId);
-                return;
-              }
-              const cached = yield* Effect.promise(() =>
-                htmlRenderCache.cacheFromUrl(
-                  { environmentId, attachmentId: ref.attachmentId },
-                  url,
-                ),
-              );
-              if (cached === null) {
-                const connState = yield* SubscriptionRef.get(supervisor.state);
-                if (connectionProjectionPhase(connState) !== "ready") {
-                  prefetchedHtmlRenders.delete(ref.attachmentId);
-                }
-              }
-            }),
-          )
-          .pipe(
-            Effect.onInterrupt(() =>
-              Effect.sync(() => {
-                prefetchedHtmlRenders.delete(ref.attachmentId);
-              }),
-            ),
-            Effect.ignore,
-            Effect.forkIn(scope),
-          );
-      },
-      { discard: true },
-    );
-  };
+  const htmlPrefetcher =
+    sharedHtmlPrefetcher ??
+    (yield* makeHtmlRenderPrefetcher({
+      cache: htmlRenderCache,
+      scope,
+      runInEnvironment: (_envId, effect) =>
+        effect.pipe(Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor)),
+    }));
+  const scheduleHtmlRenderPrefetch = (refs: ReadonlyArray<HtmlRenderReference>) =>
+    htmlPrefetcher.schedule(environmentId, refs);
 
   // Each save rewrites the whole snapshot (often an IndexedDB blob file), and
   // closing the thread saves the latest state anyway, so this only bounds crash staleness.
@@ -739,6 +860,7 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
   );
   const setDisconnected = Effect.gen(function* () {
     yield* Ref.set(awaitingCompletion, false);
+    yield* htmlPrefetcher.resetFailures(environmentId);
     yield* SubscriptionRef.update(state, (current) => ({
       ...current,
       status: current.status === "deleted" ? current.status : statusWithoutLiveData(current.data),
@@ -2191,6 +2313,18 @@ const make = Effect.gen(function* () {
     ThreadHistoryController.ThreadHistoryController,
   );
   const cache = yield* Persistence.EnvironmentCacheStore;
+  const htmlRenderCache = yield* HtmlRenderCacheService;
+  const serviceScope = yield* Effect.scope;
+  const htmlRenderPrefetcher = yield* makeHtmlRenderPrefetcher({
+    cache: htmlRenderCache,
+    scope: serviceScope,
+    runInEnvironment: (environmentId, effect) =>
+      registry.run(environmentId, effect).pipe(
+        Effect.catchTags({
+          EnvironmentNotRegisteredError: () => Effect.succeed("disconnected" as const),
+        }),
+      ),
+  });
   const snapshotLoader = yield* ThreadSnapshotLoader.ThreadSnapshotLoader;
   const historyGap = yield* ClientCapabilities.TimelineHistoryGaps;
   const activeResumes = new Map<EnvironmentIdType, Map<string, ThreadResumeCache>>();
@@ -2231,7 +2365,7 @@ const make = Effect.gen(function* () {
           cache.snapshot = undefined;
           cache.owner = undefined;
         }
-      }),
+      }).pipe(Effect.andThen(htmlRenderPrefetcher.clearEnvironment(environmentId))),
     ),
     Effect.forkScoped,
   );
@@ -2268,7 +2402,9 @@ const make = Effect.gen(function* () {
       yield* followStreamInEnvironment(
         environmentId,
         Stream.unwrap(
-          makeEnvironmentThreadState(threadId, resume).pipe(Effect.map(SubscriptionRef.changes)),
+          makeEnvironmentThreadState(threadId, resume, htmlRenderPrefetcher).pipe(
+            Effect.map(SubscriptionRef.changes),
+          ),
         ),
         {
           onRemoved: Stream.fromEffect(
@@ -2340,7 +2476,12 @@ const make = Effect.gen(function* () {
       yield* registry
         .run(
           ref.environmentId,
-          saveLatestThreadPage(ref.threadId, unheld, { cache, snapshotLoader, historyGap }),
+          saveLatestThreadPage(ref.threadId, unheld, {
+            cache,
+            snapshotLoader,
+            historyGap,
+            prefetchHtmlRenders: htmlRenderPrefetcher,
+          }),
         )
         .pipe(
           Effect.catch((error) =>

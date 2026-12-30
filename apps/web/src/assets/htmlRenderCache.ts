@@ -98,6 +98,36 @@ async function withStore<A>(
   return request?.result;
 }
 
+async function fetchHtmlRenderWithDesktopFallback(
+  input: RequestInfo | URL,
+  init?: RequestInit,
+): Promise<Response> {
+  const url =
+    typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+  let response: Response | null = null;
+  let fetchError: unknown;
+  try {
+    response = await globalThis.fetch(input, init);
+  } catch (error) {
+    if (init?.signal?.aborted) throw error;
+    fetchError = error;
+  }
+  if (response?.ok) return response;
+  const desktop = typeof window === "undefined" ? undefined : window.desktopBridge;
+  if (desktop && /^https?:/i.test(url)) {
+    await response?.body?.cancel().catch(() => {});
+    const native = await desktop.readMedia(url).catch(() => null);
+    if (native !== null && native.status >= 200 && native.status <= 599) {
+      return new Response(new Uint8Array(native.data), {
+        status: native.status,
+        ...(native.mimeType ? { headers: { "content-type": native.mimeType } } : {}),
+      });
+    }
+  }
+  if (response !== null) return response;
+  throw fetchError ?? new Error("HTML render fetch failed.");
+}
+
 export const htmlRenderCache = createHtmlRenderCache({
   storage: {
     get: async ({ environmentId, attachmentId }) => {
@@ -153,5 +183,5 @@ export const htmlRenderCache = createHtmlRenderCache({
       });
     },
   },
-  load: createHtmlRenderLoader(),
+  load: createHtmlRenderLoader({ fetch: fetchHtmlRenderWithDesktopFallback }),
 });

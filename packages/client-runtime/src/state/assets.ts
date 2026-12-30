@@ -368,6 +368,7 @@ export interface HtmlRenderDocumentTarget {
 }
 
 const DISCONNECTED_HTML_RENDER_PHASES: ReadonlySet<EnvironmentConnectionPhase> = new Set([
+  "available",
   "offline",
   "reconnecting",
   "error",

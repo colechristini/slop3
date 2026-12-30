@@ -87,7 +87,7 @@ test(
       await screen.getByRole("textbox").fill("@Ancient");
       try {
         await expect(
-          screen.getByRole("option", "Ancient design notes Thread on Scenario", { exact: false }),
+          screen.getByRole("option", "Ancient design notes linked · Scenario", { exact: false }),
         ).toBeVisible();
       } finally {
         await app.screenshot("ancient-mention");

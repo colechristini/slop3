@@ -12,6 +12,7 @@ import {
   matchComposerThreadItems,
 } from "@t3tools/client-runtime/composerThreadItems";
 import { offersLinkedEnvironments } from "@t3tools/client-runtime/link-request";
+import { isSandboxCatalogEntry } from "@t3tools/client-runtime/state/sandbox-logic";
 import { projectPanelPath } from "@t3tools/client-runtime/project-entry-path";
 import { pullRequestComposerContext } from "@t3tools/client-runtime/pull-request-agent-tasks";
 import { threadPullRequestKeyOf } from "@t3tools/client-runtime/thread-pull-requests";
@@ -762,7 +763,8 @@ function Row(props: {
           color={theme.foreground}
           numberOfLines={1}
           iosRenderer="core-text"
-          layout={{ flexShrink: item.type === "thread" ? 1 : 0 }}
+          ellipsizeMode="tail"
+          layout={item.type === "thread" ? { maxWidth: "45%", flexShrink: 0 } : { flexShrink: 0 }}
         >
           {item.label}
         </Text>
@@ -904,6 +906,10 @@ function MenuPopover(props: {
       machine: resolveEnvironmentMachineKind(presentation.serverConfig),
     }),
   );
+  const sandboxEnvironmentIds = new Set<EnvironmentId>();
+  for (const [candidateId, presentation] of presentations) {
+    if (isSandboxCatalogEntry(presentation.entry)) sandboxEnvironmentIds.add(candidateId);
+  }
   const peerLinkNamesResult = useAtomValue(
     trigger.kind === "path" && props.mentionsEnvironments
       ? peerLinkEnvironment.names({ environmentId, input: {} })
@@ -953,8 +959,10 @@ function MenuPopover(props: {
               ...matchComposerThreadItems(
                 {
                   shells,
+                  projects,
                   environmentId,
                   linkedEnvironments,
+                  sandboxEnvironmentIds,
                   excludeThreadId: props.hasThread ? props.threadRef.threadId : null,
                   threadOpens: appThreadOpens,
                   query: pathQuery,

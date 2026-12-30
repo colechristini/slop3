@@ -86,6 +86,7 @@ import type { ComposerDocumentAttachment } from "../../lib/composerContext";
 import { useProject, useProjects, useVisibleThreadShells } from "../../state/entities";
 import { useMentionableEnvironments } from "../../state/environments";
 import { useLinkedEnvironments } from "../../state/peerLinks";
+import { useSandboxEnvironmentIds } from "../../state/sandbox";
 import { useEnvironmentScopeDenied } from "../../state/session";
 import { scopeProjectRef } from "@t3tools/client-runtime/environment";
 
@@ -514,6 +515,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
       ? mentionableEnvironments
       : NO_MACHINES,
     linkedEnvironments: useLinkedEnvironments(props.environmentId),
+    sandboxEnvironmentIds: useSandboxEnvironmentIds(draftMessage.includes("@")),
     currentThreadId: props.selectedThread.id,
     projectCwd: props.projectCwd,
     pullRequestProjectId: props.serverConfig ? (project?.id ?? null) : null,

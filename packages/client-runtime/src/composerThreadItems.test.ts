@@ -2,6 +2,7 @@ import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchem
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  createComposerThreadProjectLookup,
   matchComposerEnvironmentItems,
   matchComposerProjectItems,
   matchComposerThreadItems,
@@ -162,6 +163,136 @@ it("also offers threads on linked machines, naming the machine, but no other mac
       description: "Thread on Hetzner VPS",
     },
   ]);
+
+  const sandboxA = EnvironmentId.make("env-sbx-a");
+  const sandboxB = EnvironmentId.make("env-sbx-b");
+  const projects: ReadonlyArray<ComposerProjectCandidate> = [
+    {
+      id: ProjectId.make("proj-web"),
+      environmentId: sandboxA,
+      title: "web-app",
+      workspaceRoot: "/work/web-app",
+    },
+    {
+      id: ProjectId.make("proj-api"),
+      environmentId: sandboxB,
+      title: "api-server",
+      workspaceRoot: "/work/api-server",
+    },
+    {
+      id: ProjectId.make("proj-infra"),
+      environmentId: vps,
+      title: "infra",
+      workspaceRoot: "/srv/infra",
+    },
+  ];
+  const projectItems = matchComposerThreadItems({
+    threadOpens: makeThreadOpenLedger(),
+    shells: [
+      shell("sbx-web", "Fix auth", {
+        environmentId: sandboxA,
+        projectId: ProjectId.make("proj-web"),
+      }),
+      shell("sbx-api", "Fix auth", {
+        environmentId: sandboxB,
+        projectId: ProjectId.make("proj-api"),
+      }),
+      shell("vps-infra", "Fix auth", {
+        environmentId: vps,
+        projectId: ProjectId.make("proj-infra"),
+      }),
+    ],
+    projects,
+    environmentId,
+    linkedEnvironments: new Map([
+      [sandboxA, "clever-fox"],
+      [sandboxB, "sbx-quick-cat"],
+      [vps, "Hetzner VPS"],
+    ]),
+    sandboxEnvironmentIds: new Set([sandboxA]),
+    excludeThreadId: null,
+    query: "fix auth",
+    now: Date.parse("2026-10-23T00:00:00.000Z"),
+  });
+  expect(projectItems.map(({ thread, description }) => ({ thread, description }))).toEqual([
+    { thread: { environmentId: sandboxA, threadId: "sbx-web" }, description: "web-app" },
+    { thread: { environmentId: sandboxB, threadId: "sbx-api" }, description: "api-server" },
+    {
+      thread: { environmentId: vps, threadId: "vps-infra" },
+      description: "infra · Hetzner VPS",
+    },
+  ]);
+
+  expect(
+    matchComposerThreadItems({
+      threadOpens: makeThreadOpenLedger(),
+      shells: [
+        shell("sbx-web", "Fix auth", {
+          environmentId: sandboxA,
+          projectId: ProjectId.make("proj-web"),
+        }),
+        shell("sbx-api", "Fix auth", {
+          environmentId: sandboxB,
+          projectId: ProjectId.make("proj-api"),
+        }),
+      ],
+      projects,
+      environmentId,
+      linkedEnvironments: new Map([
+        [sandboxA, "clever-fox"],
+        [sandboxB, "sbx-quick-cat"],
+      ]),
+      sandboxEnvironmentIds: new Set([sandboxA]),
+      excludeThreadId: null,
+      query: "fix auth api",
+      now: Date.parse("2026-10-23T00:00:00.000Z"),
+    }).map(({ thread }) => thread.threadId),
+  ).toEqual(["sbx-api"]);
+
+  expect(
+    matchComposerThreadItems({
+      threadOpens: makeThreadOpenLedger(),
+      shells: [
+        shell("sbx-web", "Fix auth", {
+          environmentId: sandboxA,
+          projectId: ProjectId.make("proj-web"),
+        }),
+      ],
+      projects,
+      environmentId,
+      linkedEnvironments: new Map([[sandboxA, "clever-fox"]]),
+      sandboxEnvironmentIds: new Set([sandboxA]),
+      excludeThreadId: null,
+      query: "web-app",
+      now: Date.parse("2026-10-23T00:00:00.000Z"),
+    }),
+  ).toEqual([]);
+
+  const lookup = createComposerThreadProjectLookup([
+    ...projects,
+    {
+      id: ProjectId.make("proj-t3"),
+      environmentId,
+      title: "S3 Code",
+      hasCustomTitle: true,
+      workspaceRoot: "/work/t3code",
+      repositoryIdentity: {
+        canonicalKey: "github.com/colechristini/t3code",
+        locator: {
+          source: "git-remote",
+          remoteName: "origin",
+          remoteUrl: "https://github.com/colechristini/t3code.git",
+        },
+        rootPath: "/work/t3code",
+        name: "t3code",
+        owner: "colechristini",
+        displayName: "colechristini/t3code",
+      },
+    },
+  ]);
+  expect(lookup.forRepo("colechristini/t3code")).toBe("S3 Code");
+  expect(lookup.forRepo("SpandrelResearch/deployment")).toBe("deployment");
+  expect(lookup.forEnvironment(sandboxA)).toBe("web-app");
 });
 
 describe("matchComposerEnvironmentItems", () => {

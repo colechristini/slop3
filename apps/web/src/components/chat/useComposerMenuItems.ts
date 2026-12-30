@@ -5,11 +5,14 @@ import {
   threadPullRequestKeyOf,
 } from "@t3tools/client-runtime/thread-pull-requests";
 import {
+  composerThreadMachineLabel,
+  createComposerThreadProjectLookup,
   formatComposerThreadDescription,
   matchComposerEnvironmentItems,
   matchComposerProjectItems,
   matchComposerThreadItems,
 } from "@t3tools/client-runtime/composerThreadItems";
+import { extractSandboxNameFromCatalogEntry } from "@t3tools/client-runtime/state/sandbox-logic";
 import {
   composerSearchQuery,
   settleComposerSearch,
@@ -46,7 +49,11 @@ import {
   useEnvironments,
 } from "~/state/environments";
 import { offersLinkedEnvironmentsAtom } from "~/state/peerLinks";
-import { sandboxEnvironment, useSandboxHostEnvironmentId } from "~/state/sandbox";
+import {
+  sandboxEnvironment,
+  useSandboxEnvironmentIds,
+  useSandboxHostEnvironmentId,
+} from "~/state/sandbox";
 import { selectSandboxControlPlaneUrl } from "~/state/sandboxControlPlane";
 import { environmentPresentations } from "~/state/presentation";
 import { useClientSettings } from "~/hooks/useSettings";
@@ -176,6 +183,7 @@ export function useComposerMenuItems({
   );
   const serverConfigs = useAtomValue(environmentPresentations.serverConfigsAtom);
   const sandboxHostEnvironmentId = useSandboxHostEnvironmentId();
+  const sandboxEnvironmentIds = useSandboxEnvironmentIds(sandboxHostEnvironmentId);
   const sandboxControlPlaneUrl = useClientSettings((settings) =>
     selectSandboxControlPlaneUrl(settings),
   );
@@ -305,11 +313,32 @@ export function useComposerMenuItems({
   const results = ((): ComposerCommandItem[] => {
     if (!composerTrigger) return [];
     if (composerTrigger.kind === "path") {
+      const projectLookup = createComposerThreadProjectLookup(projects, messages);
+      const describeShell = (shell: (typeof environmentThreadShells)[number]) =>
+        formatComposerThreadDescription(
+          {
+            isOwnSideChat:
+              shell.lineage.sideChat === true &&
+              shell.environmentId === environmentId &&
+              shell.lineage.parentThreadId === activeThreadId &&
+              shell.latestUserMessageAt !== null,
+            project: projectLookup.forThread(shell)?.label,
+            machine: composerThreadMachineLabel({
+              threadEnvironmentId: shell.environmentId,
+              composerEnvironmentId: environmentId,
+              linkedEnvironments: effectiveThreadReferenceEnvironments,
+              sandboxEnvironmentIds,
+            }),
+          },
+          messages,
+        );
       const titleThreadItems = matchComposerThreadItems(
         {
           shells: environmentThreadShells,
+          projects,
           environmentId,
           linkedEnvironments: effectiveThreadReferenceEnvironments,
+          sandboxEnvironmentIds,
           excludeThreadId: activeThreadId,
           query: pathTriggerQuery,
           now,
@@ -341,11 +370,7 @@ export function useComposerMenuItems({
           if (!isListedThreadLineage(shell.lineage) && !isOwnSideChat) continue;
           seenThreadKeys.add(key);
           seenThreadIds.add(shell.id);
-          const machine =
-            shell.environmentId === environmentId
-              ? undefined
-              : effectiveThreadReferenceEnvironments.get(shell.environmentId);
-          const baseLabel = formatComposerThreadDescription({ isOwnSideChat, machine }, messages);
+          const baseLabel = describeShell(shell);
           const snippet = match.snippet.replace(/\s+/g, " ").trim();
           contentThreadItems.push({
             id: `thread:${shell.environmentId}:${shell.id}`,
@@ -381,37 +406,32 @@ export function useComposerMenuItems({
           const targetEnvironmentId = usableShell
             ? usableShell.environmentId
             : EnvironmentId.make(`${SBX_SESSION_ENVIRONMENT_PREFIX}${session.sandbox || "store"}`);
-          const machine = usableShell
-            ? usableShell.environmentId === environmentId
-              ? undefined
-              : effectiveThreadReferenceEnvironments.get(usableShell.environmentId)
-            : undefined;
-          const baseLabel = usableShell
-            ? formatComposerThreadDescription(
-                {
-                  isOwnSideChat:
-                    usableShell.lineage.sideChat === true &&
-                    usableShell.environmentId === environmentId &&
-                    usableShell.lineage.parentThreadId === activeThreadId &&
-                    usableShell.latestUserMessageAt !== null,
-                  machine,
-                },
-                messages,
-              )
-            : session.harness && session.harness !== "t3"
-              ? `${session.harness} session`
-              : "Stored session";
-          const details = [
-            baseLabel,
-            !usableShell && session.sandbox ? session.sandbox : null,
-            session.snippet ? session.snippet.replace(/\s+/g, " ").trim() : null,
-          ].filter((part): part is string => Boolean(part));
+          const shellForDescription = usableShell ?? matchedShell;
+          const sandboxProject =
+            !shellForDescription && session.sandbox
+              ? (() => {
+                  const sandboxEnv = liveEnvironments.find(
+                    (env) => extractSandboxNameFromCatalogEntry(env.entry) === session.sandbox,
+                  );
+                  return sandboxEnv
+                    ? projectLookup.forEnvironment(sandboxEnv.environmentId)
+                    : undefined;
+                })()
+              : undefined;
+          const baseLabel = shellForDescription
+            ? describeShell(shellForDescription)
+            : (projectLookup.forRepo(session.repo) ??
+              sandboxProject ??
+              (session.harness && session.harness !== "t3"
+                ? `${session.harness} session`
+                : "Stored session"));
+          const snippet = session.snippet ? session.snippet.replace(/\s+/g, " ").trim() : "";
           storedSessionItems.push({
             id: `sbx-session:${session.sandbox}:${session.harness}:${session.id}`,
             type: "thread",
             thread: { environmentId: targetEnvironmentId, threadId },
             label: usableShell?.title ?? session.title,
-            description: details.join(" · "),
+            description: snippet ? `${baseLabel} · ${snippet}` : baseLabel,
           });
         }
       }

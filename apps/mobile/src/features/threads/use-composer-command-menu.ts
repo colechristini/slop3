@@ -331,6 +331,7 @@ export function useComposerCommandMenu({
   projects = EMPTY_PROJECTS,
   environments = EMPTY_ENVIRONMENTS,
   linkedEnvironments = NO_LINKED_ENVIRONMENTS,
+  sandboxEnvironmentIds,
   currentThreadId = null,
   projectCwd,
   pullRequestProjectId = null,
@@ -360,6 +361,7 @@ export function useComposerCommandMenu({
   readonly environments?: ReadonlyArray<ComposerEnvironmentCandidate>;
   /** The machines `environmentId` links to, by name, whose threads the picker also offers. */
   readonly linkedEnvironments?: ReadonlyMap<EnvironmentId, string>;
+  readonly sandboxEnvironmentIds?: ReadonlySet<EnvironmentId> | undefined;
   readonly currentThreadId?: ThreadId | null;
   readonly projectCwd: string | null;
   readonly pullRequestProjectId?: ProjectId | null;
@@ -652,8 +654,10 @@ export function useComposerCommandMenu({
         ? matchComposerThreadItems(
             {
               shells: threadShells,
+              projects,
               environmentId,
               linkedEnvironments,
+              sandboxEnvironmentIds,
               excludeThreadId: currentThreadId,
               query: pathQuery,
               now,

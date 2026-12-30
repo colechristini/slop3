@@ -1453,6 +1453,39 @@ export function useIsDeletedSandboxEnvironment(environmentId: EnvironmentId | nu
   );
 }
 
+const EMPTY_SANDBOX_IDS: ReadonlySet<EnvironmentId> = new Set();
+const EMPTY_SANDBOX_IDS_ATOM = Atom.make(EMPTY_SANDBOX_IDS).pipe(
+  Atom.withLabel("sandbox:ids:none"),
+);
+
+const sandboxEnvironmentIdsAtom = Atom.make((get): ReadonlySet<EnvironmentId> => {
+  const entries = get(environmentCatalog.catalogValueAtom).entries;
+  const prefsResult = get(mobilePreferencesAtom);
+  const sandboxEnvironments = AsyncResult.isSuccess(prefsResult)
+    ? (prefsResult.value.sandboxEnvironments ?? {})
+    : {};
+  const next = new Set<EnvironmentId>();
+  for (const [environmentId, entry] of entries) {
+    if (entry.target._tag === "PrimaryConnectionTarget") continue;
+    if (isSandboxCatalogEntry(entry) || environmentId in sandboxEnvironments) {
+      next.add(environmentId);
+    }
+  }
+  const previous = Option.getOrNull(get.self<ReadonlySet<EnvironmentId>>());
+  if (
+    previous !== null &&
+    previous.size === next.size &&
+    [...next].every((id) => previous.has(id))
+  ) {
+    return previous;
+  }
+  return next;
+}).pipe(Atom.withLabel("sandbox:ids"));
+
+export function useSandboxEnvironmentIds(enabled = true): ReadonlySet<EnvironmentId> {
+  return useAtomValue(enabled ? sandboxEnvironmentIdsAtom : EMPTY_SANDBOX_IDS_ATOM);
+}
+
 /** Drops a deleted sandbox environment from the saved catalog and preferences. */
 export async function forgetDeletedSandboxEnvironment(environmentId: EnvironmentId): Promise<void> {
   await forgetDeletedSandboxEnvironments([environmentId]);

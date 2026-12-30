@@ -16,7 +16,9 @@ import { providerInstanceEntriesFor } from "../../providerInstances";
 import {
   useEnvironmentProvidersIgnoringCheckedAt,
   useEnvironments,
+  usePrimaryEnvironmentId,
 } from "../../state/environments";
+import { enrichProviderModelsFromPeers } from "../../state/sandbox.logic";
 import { firstManagedDenial } from "../../state/managedPolicy";
 import { EMPTY_SERVER_PROVIDERS } from "../../state/server";
 import { resolveEnvModeLabel, WORKTREE_SUBMODULES_LABELS } from "../BranchToolbar.logic";
@@ -66,14 +68,21 @@ export function ProjectDefaultsSettings({ category }: { category: ProjectSetting
   const updateSettings = useUpdateScopedSettings();
   const navigate = useNavigate();
   const { environments } = useEnvironments();
+  const primaryEnvironmentId = usePrimaryEnvironmentId();
   const providersByEnvironment = useEnvironmentProvidersIgnoringCheckedAt();
   const representative = target
     ? environments.find((environment) => environment.environmentId === target.environmentId)
     : undefined;
-  const providers =
+  const rawProviders =
     (representative?.serverConfig
       ? providersByEnvironment.get(representative.environmentId)
       : undefined) ?? EMPTY_SERVER_PROVIDERS;
+  const providers = enrichProviderModelsFromPeers({
+    providers: rawProviders,
+    currentEnvironmentId: representative?.environmentId,
+    primaryEnvironmentId,
+    providersByEnvironment,
+  });
   const entries = providerInstanceEntriesFor(providers, settings, target?.projectId ?? null);
   const presentation = resolveDefaultModelSettingsPresentation(
     {
@@ -157,11 +166,16 @@ export function ProjectDefaultsSettings({ category }: { category: ProjectSetting
     settings,
     entries,
   );
+  const sideChatModelDisabledReason = useScopedModelDisabledReason(
+    "sideChatModelSelection",
+    settings,
+    entries,
+  );
   const effortDisabledReason = selection
     ? modelDisabledReason(selection.instanceId, selection.model)
     : null;
   const sideChatEffortDisabledReason = sideChatPresentation.selection
-    ? modelDisabledReason(
+    ? sideChatModelDisabledReason(
         sideChatPresentation.selection.instanceId,
         sideChatPresentation.selection.model,
       )
@@ -181,7 +195,7 @@ export function ProjectDefaultsSettings({ category }: { category: ProjectSetting
   };
 
   const setSideChatModel = (value: ModelSelection | null) => {
-    const reason = value ? modelDisabledReason(value.instanceId, value.model) : null;
+    const reason = value ? sideChatModelDisabledReason(value.instanceId, value.model) : null;
     if (reason) {
       toastManager.add({
         type: "error",
@@ -454,7 +468,7 @@ export function ProjectDefaultsSettings({ category }: { category: ProjectSetting
                       })`Parent thread`,
                     }
                   : {})}
-              getModelDisabledReason={modelDisabledReason}
+              getModelDisabledReason={sideChatModelDisabledReason}
               onOpenProviderSetup={(instanceId) => {
                 if (representative)
                   void navigate({

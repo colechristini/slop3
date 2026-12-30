@@ -20,6 +20,7 @@ import { getClientSettings, mergeEnvironmentSettings } from "../../hooks/useSett
 import {
   getCustomModelOptionsByInstance,
   getTextGenerationModelOptionsByInstance,
+  readInstanceCustomModels,
   resolveAppModelSelectionState,
 } from "../../modelSelection";
 import {
@@ -32,14 +33,21 @@ import {
   readEnvironmentProviders,
   useEnvironmentProvidersIgnoringCheckedAt,
 } from "../../state/environments";
+import { hasPeerFallbackModels, providerNeedsSignInBeforeSend } from "../chat/providerSignIn.logic";
 import type { ScopedSettingsTarget } from "./scopedSettings";
 import { useSettingsScope } from "./SettingsScopeContext";
 
 type ModelSettingKey = Extract<keyof ServerSettings, `${string}ModelSelection`>;
 
+const CHAT_MODEL_SETTING_KEYS: ReadonlySet<ModelSettingKey> = new Set([
+  "defaultModelSelection",
+  "fallbackModelSelection",
+  "sideChatModelSelection",
+]);
+
 const isModelSettingKey = (key: string): key is ModelSettingKey => key.endsWith("ModelSelection");
 
-function lacksModel(
+export function targetLacksModel(
   { settings, projectId }: ScopedSettingsTarget,
   providers: readonly ServerProvider[] | undefined,
   key: ModelSettingKey,
@@ -50,7 +58,7 @@ function lacksModel(
   },
   clientSettings: ClientSettings,
 ): boolean {
-  const textGeneration = key !== "defaultModelSelection" && key !== "fallbackModelSelection";
+  const textGeneration = !CHAT_MODEL_SETTING_KEYS.has(key);
   if (textGeneration) {
     const shownGenerator = textGeneratorForSelection(source.settings, instanceId);
     const generator = textGeneratorForSelection(settings, instanceId);
@@ -73,18 +81,42 @@ function lacksModel(
     settings,
     projectId,
   ).find((option) => option.instanceId === instanceId);
+  if (
+    !entry ||
+    !entry.isAvailable ||
+    (source.driver !== undefined && entry.driverKind !== source.driver) ||
+    (!entry.enabled && key !== "sideChatModelSelection") ||
+    (textGeneration && entry.snapshot.supportsTextGeneration === false)
+  ) {
+    return true;
+  }
+  const mergedSettings = mergeEnvironmentSettings(settings, clientSettings);
+  const hiddenModels = mergedSettings.providerModelPreferences?.[instanceId]?.hiddenModels ?? [];
+  const isCustomOnTarget = readInstanceCustomModels(
+    mergedSettings,
+    instanceId,
+    entry.driverKind,
+  ).some((custom) => custom.slug === model);
+  if (hiddenModels.includes(model) && !isCustomOnTarget) {
+    return true;
+  }
+  // Sandboxes may not be signed in or have their model catalog loaded yet.
+  if (
+    !entry.enabled ||
+    !entry.installed ||
+    entry.snapshot.auth.status === "unauthenticated" ||
+    providerNeedsSignInBeforeSend(entry.snapshot) ||
+    entry.models.length === 0 ||
+    hasPeerFallbackModels(entry.snapshot)
+  ) {
+    return false;
+  }
   const optionsForInstance = textGeneration
     ? getTextGenerationModelOptionsByInstance
     : getCustomModelOptionsByInstance;
-  const options = optionsForInstance(
-    mergeEnvironmentSettings(settings, clientSettings),
-    eligibleProviders,
-  ).get(instanceId);
-  return (
-    !entry?.enabled ||
-    !entry.isAvailable ||
-    (source.driver !== undefined && entry.driverKind !== source.driver) ||
-    !options?.some((option) => option.slug === model && !option.isUnavailable)
+  const options = optionsForInstance(mergedSettings, eligibleProviders).get(instanceId);
+  return !options?.some(
+    (option) => (option.slug === model || option.aliases?.includes(model)) && !option.isUnavailable,
   );
 }
 
@@ -110,7 +142,7 @@ export function targetsLackingModel(
         (provider) => provider.instanceId === instanceId,
       )?.driver;
       return targets.filter((target) =>
-        lacksModel(
+        targetLacksModel(
           target,
           readEnvironmentProviders(target.environmentId),
           key,
@@ -163,7 +195,7 @@ export function useScopedModelDisabledReason(
     const first = targets[0];
     return first !== undefined &&
       targets.every((target) =>
-        lacksModel(
+        targetLacksModel(
           target,
           providersByEnvironment.get(target.environmentId),
           key,

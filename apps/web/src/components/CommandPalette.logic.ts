@@ -258,6 +258,8 @@ export interface CommandPaletteActionItem extends CommandPaletteItem {
   readonly pin?: CommandPaletteItemPin;
   /** Set on toggle rows; exposed to assistive technology as `aria-checked`. */
   readonly checked?: boolean;
+  /** Set on disclosure rows; exposed to assistive technology as `aria-expanded`. */
+  readonly expanded?: boolean;
 }
 
 export interface CommandPaletteItemPin {
@@ -953,9 +955,27 @@ export interface AddProjectEnvironmentOption {
   readonly label: string;
   readonly machine: EnvironmentMachineKind;
   readonly isPrimary: boolean;
+  readonly isLocal?: boolean;
   readonly pinned?: boolean;
   readonly isConnected: boolean;
   readonly status: string;
+}
+
+export function partitionLocalAddProjectEnvironments<
+  T extends Pick<AddProjectEnvironmentOption, "isPrimary" | "isLocal">,
+>(
+  options: ReadonlyArray<T>,
+): {
+  readonly local: ReadonlyArray<T>;
+  readonly other: ReadonlyArray<T>;
+} {
+  const local: T[] = [];
+  const other: T[] = [];
+  for (const option of options) {
+    if (option.isLocal ?? option.isPrimary) local.push(option);
+    else other.push(option);
+  }
+  return { local, other };
 }
 
 export type AddProjectCloneFlow =

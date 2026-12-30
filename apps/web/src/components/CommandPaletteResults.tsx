@@ -362,6 +362,9 @@ const CommandPaletteResultRow = memo(function CommandPaletteResultRow(props: {
       {...(props.item.kind === "action" && props.item.checked !== undefined
         ? { "aria-checked": props.item.checked }
         : {})}
+      {...(props.item.kind === "action" && props.item.expanded !== undefined
+        ? { "aria-expanded": props.item.expanded }
+        : {})}
       onPointerDown={(event) => {
         if (props.item.threadRef) {
           startPaletteThreadDrag(

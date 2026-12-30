@@ -7,6 +7,7 @@ import {
   buildProjectActionItems,
   buildThreadActionItems,
   filterCommandPaletteGroups,
+  partitionLocalAddProjectEnvironments,
   reduceCommandPaletteUiState,
   resolveAddProjectEntry,
   createCommandPaletteSearchState,
@@ -45,6 +46,22 @@ describe("resolveAddProjectEntry", () => {
     ).toEqual({ kind: "choose-environment" });
     expect(resolveAddProjectEntry([{ environmentId: local }], null)).toEqual({
       kind: "choose-environment",
+    });
+  });
+});
+
+describe("partitionLocalAddProjectEnvironments", () => {
+  it("keeps primary and desktop-local environments in local and separates remotes", () => {
+    const primary = { id: "primary", isPrimary: true, isLocal: true };
+    const wsl = { id: "wsl", isPrimary: false, isLocal: true };
+    const remote = { id: "remote", isPrimary: false, isLocal: false };
+    expect(partitionLocalAddProjectEnvironments([primary, wsl, remote])).toEqual({
+      local: [primary, wsl],
+      other: [remote],
+    });
+    expect(partitionLocalAddProjectEnvironments([remote])).toEqual({
+      local: [],
+      other: [remote],
     });
   });
 });

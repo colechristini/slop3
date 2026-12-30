@@ -2440,6 +2440,7 @@
   "98192642bb3e48bc": "Sources",
   "caa7eab3d2b45bf3": [["environment"], " is not connected."],
   "8f9283941fb0dbdb": "The selected environment is not connected.",
+  "b87bf759068799e2": "Other environments",
   "5fc39e81d8249875": "Environments",
   "a20baba0c6f9c47f": "Connect an environment",
   "5480cdeb9795f7a1": "No connected environment can add a project",

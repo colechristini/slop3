@@ -32,6 +32,7 @@ const scopes = vi.hoisted(() => ({
   isBrowsePending: false,
   lookupRepository: vi.fn(),
   hasRemote: false,
+  remoteNewProjectsRoot: null as string | null,
   projects: [] as EnvironmentProject[],
   remoteProviders: [] as ServerProvider[],
   browse: vi.fn().mockResolvedValue({ _tag: "Success", value: { entries: [] } }),
@@ -56,6 +57,7 @@ const setup = (deniedScope?: string, sourceControl?: unknown, isBrowsePending = 
   scopes.denied = deniedScope;
   scopes.sourceControl = sourceControl;
   scopes.hasRemote = false;
+  scopes.remoteNewProjectsRoot = null;
   scopes.projects = [];
   scopes.remoteProviders = [];
   scopes.browse.mockClear();
@@ -171,6 +173,9 @@ vi.mock("../state/environments", async (original) => ({
               serverConfig: {
                 environment: { platform: { os: "linux" }, capabilities: {} },
                 settings: { addProjectBaseDirectory: "/remote/" },
+                ...(scopes.remoteNewProjectsRoot
+                  ? { newProjectsRoot: scopes.remoteNewProjectsRoot }
+                  : {}),
                 providers: scopes.remoteProviders,
               },
             },
@@ -455,4 +460,46 @@ it("starts a grouped project's thread on the checkout whose machine has a usable
 
   await vi.waitFor(() => expect(scopes.openDraft).toHaveBeenCalledOnce());
   expect(scopes.openDraft).toHaveBeenCalledWith(scopeProjectRef(usable.environmentId, usable.id));
+});
+
+it("collapses non-local environments in Add project until expanded or searched", async () => {
+  setup();
+  scopes.hasRemote = true;
+  await using _screen = await render(<CommandPalette>{null}</CommandPalette>);
+  await act(() => openCommandPalette({ open: "add-project" }));
+
+  const toggle = page.getByRole("option", { name: /Other environments/ });
+  await expect.element(page.getByRole("option", { name: /This device/ })).toBeVisible();
+  await expect.element(toggle).toHaveAttribute("aria-expanded", "false");
+  await expect.element(page.getByRole("option", { name: /Build machine/ })).not.toBeInTheDocument();
+
+  await page.getByRole("combobox").fill("Build");
+  await expect.element(page.getByRole("option", { name: /Build machine/ })).toBeVisible();
+
+  await page.getByRole("combobox").fill("");
+  await expect.element(toggle).toHaveAttribute("aria-expanded", "false");
+  await expect.element(page.getByRole("option", { name: /Build machine/ })).not.toBeInTheDocument();
+
+  await toggle.click();
+  await expect.element(toggle).toHaveAttribute("aria-expanded", "true");
+  await expect.element(page.getByRole("option", { name: /Build machine/ })).toBeVisible();
+});
+
+it("collapses non-local environments in New project on local until expanded", async () => {
+  setup();
+  scopes.hasRemote = true;
+  scopes.remoteNewProjectsRoot = "/remote/";
+  await using _screen = await render(<CommandPalette>{null}</CommandPalette>);
+  await act(() => openCommandPalette({ open: "add-project" }));
+  await page.getByRole("option", { name: /This device/ }).click();
+  await page.getByText("New project", { exact: true }).click();
+
+  const toggle = page.getByRole("option", { name: /Other environments/ });
+  await expect.element(page.getByRole("option", { name: /This device/ })).toBeVisible();
+  await expect.element(toggle).toHaveAttribute("aria-expanded", "false");
+  await expect.element(page.getByRole("option", { name: /Build machine/ })).not.toBeInTheDocument();
+
+  await toggle.click();
+  await expect.element(toggle).toHaveAttribute("aria-expanded", "true");
+  await expect.element(page.getByRole("option", { name: /Build machine/ })).toBeVisible();
 });

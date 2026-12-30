@@ -1,5 +1,5 @@
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
-import { msg, T, useGT, useMessages, Var } from "gt-react";
+import { msg, part, plural, T, useGT, useMessages, Var } from "gt-react";
 import { type MessageResolver } from "../i18n/messages";
 import { threadPullRequestLinkMode } from "@t3tools/client-runtime/thread-pull-request-compatibility";
 import { visibleThreadPullRequests } from "@t3tools/shared/threadPullRequests";
@@ -245,6 +245,7 @@ import {
   createCommandPaletteSearchState,
   type CommandPaletteGroup,
   resolveAddProjectEntry,
+  partitionLocalAddProjectEnvironments,
   type AddProjectCloneFlow,
   type AddProjectEnvironmentOption,
   buildPaletteRemoteSourceReadiness,
@@ -640,6 +641,10 @@ function OpenCommandPaletteDialog(props: {
   const [addProjectEnvironmentId, setAddProjectEnvironmentId] = useState<EnvironmentId | null>(
     null,
   );
+  const [addProjectOtherEnvironmentsExpanded, setAddProjectOtherEnvironmentsExpanded] =
+    useState(false);
+  const [newProjectOtherEnvironmentsExpanded, setNewProjectOtherEnvironmentsExpanded] =
+    useState(false);
   const [isPickingProjectFolder, setIsPickingProjectFolder] = useState(false);
   const [addProjectCloneFlow, setAddProjectCloneFlow] = useState<AddProjectCloneFlow | null>(null);
   const [newProjectFlow, setNewProjectFlow] = useState<{
@@ -809,6 +814,7 @@ function OpenCommandPaletteDialog(props: {
       .filter((environment) => canCreateProjectInEnvironment(environment.connection.phase))
       .map((environment): AddProjectEnvironmentOption => {
         const isPrimary = environment.entry.target._tag === "PrimaryConnectionTarget";
+        const isLocal = isPrimary || isDesktopLocalConnectionTarget(environment.entry.target);
         return {
           environmentId: environment.environmentId,
           label: resolveEnvironmentOptionLabel(
@@ -820,6 +826,7 @@ function OpenCommandPaletteDialog(props: {
             messages,
           ),
           isPrimary,
+          isLocal,
           pinned: environment.pinned,
           machine: resolveEnvironmentMachineKind(environment.serverConfig),
           isConnected: canCreateProjectInEnvironment(environment.connection.phase),
@@ -1188,6 +1195,8 @@ function OpenCommandPaletteDialog(props: {
     setNewProjectFlow(null);
     if (viewStack.length <= 1) {
       setAddProjectEnvironmentId(null);
+      setAddProjectOtherEnvironmentsExpanded(false);
+      setNewProjectOtherEnvironmentsExpanded(false);
     } else if (newProjectFlow?.sourcesEnvironmentId) {
       setAddProjectEnvironmentId(newProjectFlow.sourcesEnvironmentId);
     }
@@ -1288,6 +1297,12 @@ function OpenCommandPaletteDialog(props: {
     environmentId: EnvironmentId,
     sourcesEnvironmentId: EnvironmentId | null,
   ): void => {
+    const targetOption = addProjectEnvironmentOptions.find(
+      (option) => option.environmentId === environmentId,
+    );
+    setNewProjectOtherEnvironmentsExpanded(
+      targetOption !== undefined && !(targetOption.isLocal ?? targetOption.isPrimary),
+    );
     setAddProjectEnvironmentId(environmentId);
     setAddProjectCloneFlow(null);
     setNewProjectFlow({ environmentId, sourcesEnvironmentId, step: "name" });
@@ -1499,6 +1514,36 @@ function OpenCommandPaletteDialog(props: {
       run(option.environmentId);
     },
   });
+  const buildOtherEnvironmentsToggleItem = (input: {
+    readonly value: string;
+    readonly count: number;
+    readonly expanded: boolean;
+    readonly disabled?: boolean;
+    readonly onToggle: () => void;
+  }): CommandPaletteActionItem => ({
+    kind: "action",
+    value: input.value,
+    searchTerms: ["other environments", "remote", "sandbox"],
+    title: gt`Other environments`,
+    description: gt`${plural(
+      { count: input.count },
+      {
+        one: part`${{ count: input.count }} environment`,
+        other: part`${{ count: input.count }} environments`,
+      },
+    )}`,
+    icon: (
+      <ChevronRightIcon
+        className={cn(ITEM_ICON_CLASS, "transition-transform", input.expanded && "rotate-90")}
+      />
+    ),
+    expanded: input.expanded,
+    ...(input.disabled ? { disabled: true } : {}),
+    keepOpen: true,
+    run: async () => {
+      input.onToggle();
+    },
+  });
   const orderedAddProjectEnvironmentOptions = useOrderWhileOpen(
     addProjectEnvironmentOptions,
     (option) => option.environmentId,
@@ -1515,13 +1560,56 @@ function OpenCommandPaletteDialog(props: {
     (option) => option.isConnected && newProjectsRootFor(option.environmentId) !== null,
   );
 
-  const addProjectEnvironmentGroups = [
-    {
-      value: "environments",
-      label: gt`Environments`,
-      items: addProjectEnvironmentItems,
-    },
-  ];
+  const partitionedAddProjectEnvironments = partitionLocalAddProjectEnvironments(
+    orderedAddProjectEnvironmentOptions,
+  );
+  const shouldCollapseAddProjectOtherEnvironments =
+    deferredQuery.trim().length === 0 &&
+    partitionedAddProjectEnvironments.local.length > 0 &&
+    partitionedAddProjectEnvironments.other.length > 0;
+  const addProjectEnvironmentGroups: ReadonlyArray<CommandPaletteGroup> =
+    shouldCollapseAddProjectOtherEnvironments
+      ? [
+          {
+            value: "environments",
+            label: gt`Environments`,
+            items: partitionedAddProjectEnvironments.local.map((option) =>
+              buildEnvironmentItem(
+                option,
+                `action:add-project:environment:${option.environmentId}`,
+                startAddProjectSourceSelection,
+              ),
+            ),
+          },
+          {
+            value: "other-environments",
+            label: "",
+            items: [
+              buildOtherEnvironmentsToggleItem({
+                value: "action:add-project:toggle-other-environments",
+                count: partitionedAddProjectEnvironments.other.length,
+                expanded: addProjectOtherEnvironmentsExpanded,
+                onToggle: () => setAddProjectOtherEnvironmentsExpanded((expanded) => !expanded),
+              }),
+              ...(addProjectOtherEnvironmentsExpanded
+                ? partitionedAddProjectEnvironments.other.map((option) =>
+                    buildEnvironmentItem(
+                      option,
+                      `action:add-project:environment:${option.environmentId}`,
+                      startAddProjectSourceSelection,
+                    ),
+                  )
+                : []),
+            ],
+          },
+        ]
+      : [
+          {
+            value: "environments",
+            label: gt`Environments`,
+            items: addProjectEnvironmentItems,
+          },
+        ];
 
   const openConnectionSettings = () => {
     setOpen(false);
@@ -1538,6 +1626,7 @@ function OpenCommandPaletteDialog(props: {
         openConnectionSettings();
         return;
       case "choose-environment":
+        setAddProjectOtherEnvironmentsExpanded(false);
         pushPaletteView({
           addonIcon: <FolderPlusIcon className={ADDON_ICON_CLASS} />,
           groups: addProjectEnvironmentGroups,
@@ -3080,6 +3169,7 @@ function OpenCommandPaletteDialog(props: {
   const hasCustomNewProjectsDirectory =
     (newProjectEnvironment?.serverConfig?.settings.newProjectsDirectory ?? "") !== "";
   const newProjectPublishToggleValue = "new-project:publish";
+  const newProjectToggleOtherEnvironmentsValue = "new-project:toggle-other-environments";
   const showExistingProjectSources = (environmentId: EnvironmentId) => {
     const sourcesEnvironmentId = newProjectFlow?.sourcesEnvironmentId ?? null;
     if (sourcesEnvironmentId === environmentId) {
@@ -3112,28 +3202,61 @@ function OpenCommandPaletteDialog(props: {
         ? null
         : (environmentLabelById.get(newProjectFlow.environmentId) ?? null)))
     : null;
-  const newProjectMachineGroup: CommandPaletteView["groups"][number] | null =
+  const buildNewProjectMachineItem = (option: AddProjectEnvironmentOption) => ({
+    ...buildEnvironmentItem(
+      option,
+      `new-project:environment:${option.environmentId}`,
+      switchNewProjectEnvironment,
+    ),
+    ...(isCreatingNewProject ? { disabled: true } : {}),
+    ...(newProjectFlow !== null && option.environmentId === newProjectFlow.environmentId
+      ? {
+          titleTrailingContent: (
+            <CheckIcon className="ms-auto size-4 shrink-0 text-muted-foreground/70" />
+          ),
+        }
+      : {}),
+  });
+  const partitionedNewProjectEnvironments = partitionLocalAddProjectEnvironments(
+    newProjectEnvironmentOptions,
+  );
+  const shouldCollapseNewProjectOtherEnvironments =
+    partitionedNewProjectEnvironments.local.length > 0 &&
+    partitionedNewProjectEnvironments.other.length > 0;
+  const newProjectMachineGroups: CommandPaletteView["groups"] =
     !showNewProjectMachines || newProjectFlow === null
-      ? null
-      : {
-          value: "new-project-machines",
-          label: gt`Environments`,
-          items: newProjectEnvironmentOptions.map((option) => ({
-            ...buildEnvironmentItem(
-              option,
-              `new-project:environment:${option.environmentId}`,
-              switchNewProjectEnvironment,
-            ),
-            ...(isCreatingNewProject ? { disabled: true } : {}),
-            ...(option.environmentId === newProjectFlow.environmentId
-              ? {
-                  titleTrailingContent: (
-                    <CheckIcon className="ms-auto size-4 shrink-0 text-muted-foreground/70" />
-                  ),
-                }
-              : {}),
-          })),
-        };
+      ? []
+      : shouldCollapseNewProjectOtherEnvironments
+        ? [
+            {
+              value: "new-project-machines",
+              label: gt`Environments`,
+              items: partitionedNewProjectEnvironments.local.map(buildNewProjectMachineItem),
+            },
+            {
+              value: "new-project-other-machines",
+              label: "",
+              items: [
+                buildOtherEnvironmentsToggleItem({
+                  value: newProjectToggleOtherEnvironmentsValue,
+                  count: partitionedNewProjectEnvironments.other.length,
+                  expanded: newProjectOtherEnvironmentsExpanded,
+                  disabled: isCreatingNewProject,
+                  onToggle: () => setNewProjectOtherEnvironmentsExpanded((expanded) => !expanded),
+                }),
+                ...(newProjectOtherEnvironmentsExpanded
+                  ? partitionedNewProjectEnvironments.other.map(buildNewProjectMachineItem)
+                  : []),
+              ],
+            },
+          ]
+        : [
+            {
+              value: "new-project-machines",
+              label: gt`Environments`,
+              items: newProjectEnvironmentOptions.map(buildNewProjectMachineItem),
+            },
+          ];
   const newProjectExistingGroup: CommandPaletteView["groups"][number] | null =
     !isNewProjectNameStep || newProjectFlow === null
       ? null
@@ -3209,7 +3332,7 @@ function OpenCommandPaletteDialog(props: {
   let displayedGroups: CommandPaletteView["groups"] = filteredGroups;
   if (isNewProjectNameStep) {
     displayedGroups = [
-      ...(newProjectMachineGroup ? [newProjectMachineGroup] : []),
+      ...newProjectMachineGroups,
       ...newProjectOptionGroups,
       ...(newProjectExistingGroup ? [newProjectExistingGroup] : []),
     ];
@@ -3314,6 +3437,10 @@ function OpenCommandPaletteDialog(props: {
   const isPublishToggleHighlighted = useStore(
     highlight,
     ({ value }) => isNewProjectNameStep && value === newProjectPublishToggleValue,
+  );
+  const isOtherEnvironmentsToggleHighlighted = useStore(
+    highlight,
+    ({ value }) => isNewProjectNameStep && value === newProjectToggleOtherEnvironmentsValue,
   );
   const createShortcutLabel = hasHighlightedNewProjectItem
     ? `${submitModifierLabel} Enter`
@@ -3817,7 +3944,7 @@ function OpenCommandPaletteDialog(props: {
   const footerActionLabel = isNewProjectNameStep
     ? !hasHighlightedNewProjectItem
       ? gt`Create`
-      : isPublishToggleHighlighted
+      : isPublishToggleHighlighted || isOtherEnvironmentsToggleHighlighted
         ? gt`Toggle`
         : gt`Select`
     : addProjectCloneFlow?.step === "repository"

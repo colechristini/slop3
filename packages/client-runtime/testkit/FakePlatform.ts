@@ -316,7 +316,9 @@ export const makeInMemoryStorage = (): InMemoryStorage => {
             dpopTokens.delete(environmentId);
             lastConnectedRoutes.delete(environmentId);
             connectionActivity.delete(environmentId);
-            removedEnvs.add(environmentId);
+            if (options?.recordRemoval !== false) {
+              removedEnvs.add(environmentId);
+            }
             if (options?.preservePin !== true) {
               pinnedEnvs.delete(environmentId);
             }

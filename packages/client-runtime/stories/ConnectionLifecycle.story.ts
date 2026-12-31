@@ -625,6 +625,18 @@ describe("Spec: Connection Lifecycle, Routing, Wakeups, and Registry", () => {
         Story.Relay.setStatus(relayWake, { status: "online", checkedAt: "2026-06-06T00:10:00Z" }),
         Story.Relay.refreshDiscovery(),
         Story.Client.awaitConnected(relayWake, { minGeneration: 1 }),
+
+        // A blocked relay (such as an unlinked sandbox) also wakes once fresh discovery reports it online again.
+        Story.do("unlink relayWake and drop its cached DPoP token", (state) => {
+          state.relay.unlinkHost(relayWake.environmentId);
+          state.storage.dpopTokens.delete(relayWake.environmentId);
+        }),
+        Story.Host.dropSockets(relayWake),
+        Story.advance("1 second"),
+        Story.Client.awaitPhase(relayWake, "blocked"),
+        Story.Relay.linkHost(relayWake, { status: "online", checkedAt: "2026-06-06T00:15:00Z" }),
+        Story.Relay.refreshDiscovery(),
+        Story.Client.awaitConnected(relayWake, { minGeneration: 2 }),
       );
     },
   );
@@ -1046,14 +1058,14 @@ describe("Spec: Connection Lifecycle, Routing, Wakeups, and Registry", () => {
         Story.Client.restart(),
         Story.Client.awaitConnected(live),
         Story.do(
-          "pause a gone sandbox that holds threads, then let it connect once listed",
+          "pause a gone sandbox that holds threads without setting unsupportedReason, then resume it once listed",
           (state) =>
             Effect.gen(function* () {
               const registry = state.registry();
-              const reason = () =>
+              const entry = () =>
                 registry.entries.pipe(
                   SubscriptionRef.get,
-                  Effect.map((entries) => entries.get(stale.environmentId)?.unsupportedReason),
+                  Effect.map((entries) => entries.get(stale.environmentId)),
                 );
               const gone = {
                 retentionDays: 30,
@@ -1061,9 +1073,9 @@ describe("Spec: Connection Lifecycle, Routing, Wakeups, and Registry", () => {
                 hasLocalThreads: () => true,
               };
               expect(yield* registry.pruneStaleSandboxConnections(gone)).toEqual([]);
-              expect(yield* reason()).toEqual(expect.stringContaining("deleted"));
+              expect((yield* entry())?.unsupportedReason).toBeUndefined();
               yield* registry.pruneStaleSandboxConnections({ retentionDays: 30 });
-              expect(yield* reason()).toBeUndefined();
+              expect((yield* entry())?.unsupportedReason).toBeUndefined();
             }),
         ),
         Story.do("prune with a one-day retention", (state) =>
@@ -1072,14 +1084,101 @@ describe("Spec: Connection Lifecycle, Routing, Wakeups, and Registry", () => {
             .pruneStaleSandboxConnections({ retentionDays: 1 })
             .pipe(Effect.map((ids) => removed.push(...ids))),
         ),
-        Story.do("expect only the stale sandbox removed", (state) => {
-          expect(removed).toEqual([stale.environmentId]);
-          expect(state.storage.targetsByEnv.has(stale.environmentId)).toBe(false);
-          expect(state.storage.connectionActivity.has(stale.environmentId)).toBe(false);
-          expect(state.storage.removedEnvs.has(stale.environmentId)).toBe(true);
-          expect(state.storage.targetsByEnv.has(live.environmentId)).toBe(true);
-          expect(state.storage.targetsByEnv.has(laptop.environmentId)).toBe(true);
+        Story.do(
+          "expect only the stale sandbox removed without tombstoning future relay re-adoption",
+          (state) => {
+            expect(removed).toEqual([stale.environmentId]);
+            expect(state.storage.targetsByEnv.has(stale.environmentId)).toBe(false);
+            expect(state.storage.connectionActivity.has(stale.environmentId)).toBe(false);
+            expect(state.storage.removedEnvs.has(stale.environmentId)).toBe(false);
+            expect(state.storage.targetsByEnv.has(live.environmentId)).toBe(true);
+            expect(state.storage.targetsByEnv.has(laptop.environmentId)).toBe(true);
+          },
+        ),
+      );
+    },
+  );
+
+  it.effect(
+    "re-adopts a pruned relay sandbox once it comes back online and preserves gone sandboxes with cached threads on disk",
+    () => {
+      const prunedSbx = Story.Host.define("env-sbx-pruned-relay", {
+        label: "sbx-pruned-relay",
+        httpBaseUrl: "https://sbx-pruned-relay.example.test",
+        dpopEnabled: true,
+      });
+      const cachedThreadsSbx = Story.Host.define("env-sbx-cached-threads", {
+        label: "sbx-cached-threads",
+        httpBaseUrl: "https://sbx-cached-threads.example.test",
+        dpopEnabled: true,
+      });
+
+      return Story.make({
+        name: "sandbox-pruning-readopt-and-disk-cache-protection",
+        initialCloudAccount: { accountId: "account-1" },
+        hosts: [prunedSbx, cachedThreadsSbx],
+      })(
+        Story.Relay.linkHost(prunedSbx, { status: "online", checkedAt: "2026-06-06T00:00:00Z" }),
+        Story.Relay.linkHost(cachedThreadsSbx, {
+          status: "online",
+          checkedAt: "2026-06-06T00:00:00Z",
         }),
+        Story.Client.registerRelay(prunedSbx),
+        Story.Client.registerRelay(cachedThreadsSbx),
+        Story.Client.awaitConnected(prunedSbx, { minGeneration: 1 }),
+        Story.Client.awaitConnected(cachedThreadsSbx, { minGeneration: 1 }),
+        Story.Client.setEnabled(prunedSbx, false),
+        Story.Client.setEnabled(cachedThreadsSbx, false),
+        Story.Client.awaitPhase(prunedSbx, "available"),
+        Story.Client.awaitPhase(cachedThreadsSbx, "available"),
+        Story.do(
+          "age prunedSbx and seed a cached shell with a thread for cachedThreadsSbx",
+          (state) => {
+            const prev = state.storage.connectionActivity.get(prunedSbx.environmentId)!;
+            state.storage.connectionActivity.set(prunedSbx.environmentId, {
+              ...prev,
+              addedAt: prev.addedAt - 10 * DAY_MS,
+              lastConnectedAt: (prev.lastConnectedAt ?? prev.addedAt) - 10 * DAY_MS,
+            });
+            state.storage.shellCache.set(cachedThreadsSbx.environmentId, {
+              snapshotSequence: 1,
+              projects: [],
+              threads: [{ id: "thread-on-disk" } as never],
+              archivedThreads: [],
+              pendingTurnStarts: [],
+              updatedAt: "2026-06-06T00:00:00Z",
+            } as never);
+          },
+        ),
+        Story.Relay.setStatus(prunedSbx, { status: "offline", checkedAt: "2026-06-06T00:05:00Z" }),
+        Story.Client.restart(),
+        Story.advance("10 seconds"),
+        Story.do(
+          "prune removes expired sandbox without tombstone and keeps gone sandbox whose threads exist in disk cache",
+          (state) =>
+            Effect.gen(function* () {
+              const removedIds = yield* state.registry().pruneStaleSandboxConnections({
+                retentionDays: 1,
+                isGone: (id) => id === cachedThreadsSbx.environmentId,
+                // Simulates an unhydrated UI atom reporting 0 local threads.
+                hasLocalThreads: () => false,
+              });
+              expect(removedIds).toEqual([prunedSbx.environmentId]);
+              expect(state.storage.targetsByEnv.has(prunedSbx.environmentId)).toBe(false);
+              expect(state.storage.removedEnvs.has(prunedSbx.environmentId)).toBe(false);
+              expect(state.storage.targetsByEnv.has(cachedThreadsSbx.environmentId)).toBe(true);
+            }),
+        ),
+        // While still offline, discovery must not immediately re-adopt the pruned sandbox.
+        Story.Relay.refreshDiscovery(),
+        Story.settle(6),
+        Story.do("offline pruned sandbox stays absent", (state) => {
+          expect(state.storage.targetsByEnv.has(prunedSbx.environmentId)).toBe(false);
+        }),
+        // Once the sandbox wakes back up and is online, discovery automatically re-adopts it.
+        Story.Relay.setStatus(prunedSbx, { status: "online", checkedAt: "2026-06-06T00:10:00Z" }),
+        Story.Relay.refreshDiscovery(),
+        Story.Client.awaitConnected(prunedSbx, { minGeneration: 1 }),
       );
     },
   );

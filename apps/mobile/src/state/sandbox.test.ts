@@ -141,8 +141,14 @@ vi.mock("../connection/catalog", async () => {
       },
       remove: {
         label: "remove",
-        run: (_registry: unknown, environmentId: EnvironmentId) =>
+        run: (
+          _registry: unknown,
+          input:
+            | EnvironmentId
+            | { readonly environmentId: EnvironmentId; readonly recordRemoval?: boolean },
+        ) =>
           E.sync(() => {
+            const environmentId = typeof input === "string" ? input : input.environmentId;
             mocks.removedEnvironments.push(environmentId);
             mocks.catalogEntries.delete(environmentId);
             registry().set(mocks.catalogAtom, { entries: new Map(mocks.catalogEntries) });

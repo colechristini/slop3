@@ -1,4 +1,5 @@
 import type { RelayEnvironmentStatusResponse } from "@t3tools/contracts/relay";
+import { sandboxNameFromLabel } from "@t3tools/contracts/sandbox";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -110,7 +111,11 @@ const wakeBackedOffDiscoveredEnvironments = Effect.fn(
               EnvironmentNotRegisteredError: () => Effect.undefined,
             }),
           );
-          if (connectionState?.phase === "backoff") {
+          if (
+            connectionState?.phase === "backoff" ||
+            (connectionState?.phase === "blocked" &&
+              connectionState.lastFailure?.reason !== "unsupported")
+          ) {
             yield* registry.retryNow(environmentId);
           }
         }
@@ -151,6 +156,7 @@ const adoptDiscoveredEnvironments = Effect.fn("connection.adoptDiscoveredEnviron
             if (
               saved.has(environmentId) ||
               availability === "checking" ||
+              (availability !== "online" && sandboxNameFromLabel(environment.label) !== null) ||
               (descriptor !== undefined &&
                 orchestrationProtocolCompatibilityError(descriptor) !== null)
             ) {

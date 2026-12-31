@@ -338,6 +338,12 @@ function reconcileSandboxStatus(status: SandboxStatusResult): void {
     }
   };
   for (const sandbox of status.sandboxes) {
+    if (sandbox.s3EnvironmentId) {
+      const s3EnvId = sandbox.s3EnvironmentId as EnvironmentId;
+      if (entries.get(s3EnvId)?.target._tag !== "PrimaryConnectionTarget") {
+        recordSandboxEntry(s3EnvId, sandbox);
+      }
+    }
     const id = findSandboxEnvironmentId({ sandbox, entries, sandboxEnvironments });
     if (id !== null && entries.get(id)?.target._tag !== "PrimaryConnectionTarget") {
       recordSandboxEntry(id, sandbox);
@@ -385,11 +391,19 @@ function reconcileSandboxStatus(status: SandboxStatusResult): void {
   if (newlyDiscovered.length > 0) {
     void rememberSandboxEnvironments(newlyDiscovered);
   }
+  const relayEnvironments = relayEnvironmentDiscovery.stateValueAtom
+    ? appAtomRegistry.get(relayEnvironmentDiscovery.stateValueAtom).environments
+    : null;
   const pruneIds: EnvironmentId[] = [];
   const recordIds: EnvironmentId[] = [];
   for (const [environmentId, entry] of entries) {
     if (entry.target._tag === "PrimaryConnectionTarget") continue;
     if (liveIds.has(environmentId)) {
+      pruneIds.push(environmentId);
+      continue;
+    }
+    const discovered = relayEnvironments?.get(environmentId);
+    if (discovered?.availability === "online" || discovered?.availability === "checking") {
       pruneIds.push(environmentId);
       continue;
     }
@@ -407,8 +421,11 @@ function reconcileSandboxStatus(status: SandboxStatusResult): void {
   void pruneDeletedSandboxEnvironmentIds(pruneIds);
   // A deleted sandbox never connects: without threads held here it is dropped, and with them it
   // stays, paused, so its chats remain readable without retrying.
+  const shellHydrated = (id: EnvironmentId) =>
+    typeof environmentShell.stateAtom !== "function" ||
+    !AsyncResult.isInitial(appAtomRegistry.get(environmentShell.stateAtom(id)));
   const forgettableIds = recordIds.filter(
-    (id) => entries.get(id)?.enabled !== true || localThreadCount(id) === 0,
+    (id) => entries.get(id)?.enabled !== true || (shellHydrated(id) && localThreadCount(id) === 0),
   );
   const retainedIds = recordIds.filter((id) => !forgettableIds.includes(id));
   void forgetDeletedSandboxEnvironments(forgettableIds);
@@ -1498,11 +1515,16 @@ async function forgetDeletedSandboxEnvironments(
   const removed = new Set<string>(environmentIds);
   setDeletedSandboxOverrides(environmentIds, false);
   for (const environmentId of environmentIds) {
-    await runAtomCommand(appAtomRegistry, environmentCatalog.remove, environmentId, {
-      label: "sandbox:forget-environment",
-      reportFailure: false,
-      reportDefect: false,
-    });
+    await runAtomCommand(
+      appAtomRegistry,
+      environmentCatalog.remove,
+      { environmentId, recordRemoval: false },
+      {
+        label: "sandbox:forget-environment",
+        reportFailure: false,
+        reportDefect: false,
+      },
+    );
   }
   await runAtomCommand(
     appAtomRegistry,

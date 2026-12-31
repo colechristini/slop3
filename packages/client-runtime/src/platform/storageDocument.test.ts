@@ -221,6 +221,11 @@ describe("ConnectionCatalogDocument", () => {
       removedEnvironmentIds: [ENVIRONMENT_ID],
     });
     expect(registerConnectionInCatalog(removed, registration).removedEnvironmentIds).toEqual([]);
+
+    const pruned = removeConnectionFromCatalog(registered, ENVIRONMENT_ID, {
+      recordRemoval: false,
+    });
+    expect(pruned).toEqual(EMPTY_CONNECTION_CATALOG_DOCUMENT);
   });
 
   it("stores a DPoP token for a registered relay environment", () => {

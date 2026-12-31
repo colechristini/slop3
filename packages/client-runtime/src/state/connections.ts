@@ -172,9 +172,22 @@ export function createEnvironmentCatalogAtoms<R, E>(
     label: "environment-catalog:remove",
     scheduler: commandScheduler,
     concurrency: serial,
-    execute: (environmentId: EnvironmentIdType) =>
+    execute: (
+      input:
+        | EnvironmentIdType
+        | { readonly environmentId: EnvironmentIdType; readonly recordRemoval?: boolean },
+    ) =>
       EnvironmentRegistry.EnvironmentRegistry.pipe(
-        Effect.flatMap((registry) => registry.remove(environmentId)),
+        Effect.flatMap((registry) =>
+          typeof input === "string"
+            ? registry.remove(input)
+            : registry.remove(
+                input.environmentId,
+                input.recordRemoval === undefined
+                  ? undefined
+                  : { recordRemoval: input.recordRemoval },
+              ),
+        ),
       ),
   });
   const removeRelayEnvironments = createRuntimeCommand(runtime, {

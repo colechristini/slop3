@@ -1,3 +1,7 @@
+import {
+  RelayConnectionRegistration,
+  RelayConnectionTarget,
+} from "@t3tools/client-runtime/connection";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import {
   executeAtomQuery,
@@ -212,13 +216,12 @@ export const disconnectedSandboxAtom = Atom.family((environmentId: EnvironmentId
   Atom.make((get) => {
     const target = get(environmentPresentations.presentationAtom(environmentId));
     if (
-      !target ||
-      target.entry.target._tag === "PrimaryConnectionTarget" ||
-      target.connection.phase === "connected" ||
+      target?.entry.target._tag === "PrimaryConnectionTarget" ||
+      target?.connection.phase === "connected" ||
       get(isDeletedSandboxEnvironmentAtom(environmentId))
     )
       return null;
-    const savedName = extractSandboxNameFromCatalogEntry(target.entry);
+    const savedName = target ? extractSandboxNameFromCatalogEntry(target.entry) : null;
     for (const [hostId, host] of get(environmentPresentations.presentationsAtom)) {
       if (
         hostId === environmentId ||
@@ -233,14 +236,16 @@ export const disconnectedSandboxAtom = Atom.family((environmentId: EnvironmentId
       if (!status?.available || status.error !== null) continue;
       const sandbox =
         status.sandboxes.find((box) => box.s3EnvironmentId === environmentId) ??
-        status.sandboxes.find((box) => !box.s3EnvironmentId && box.name === savedName);
+        (savedName
+          ? status.sandboxes.find((box) => !box.s3EnvironmentId && box.name === savedName)
+          : undefined);
       if (!sandbox) continue;
       return {
         hostId,
         sandbox,
         busy: get(busyActionAtom(environmentId)) !== null,
         waking: get(busyActionAtom(environmentId)) === "wake",
-        canWake: canWakeDisconnectedSandbox(target.connection),
+        canWake: canWakeDisconnectedSandbox(target?.connection),
         canSleep: sandbox.status === "awake" && get(commands.sleep.permissionAtom(hostId)),
       };
     }
@@ -286,28 +291,35 @@ function wakeSandboxTarget(
       const catalogEntry = appAtomRegistry
         .get(environmentCatalog.catalogValueAtom)
         .entries.get(environmentId);
-      if (catalogEntry) {
-        if (event.connection.kind === "pairing") {
-          const paired = await runAtomCommand(appAtomRegistry, connectExpectedPairingUrl, {
-            pairingUrl: event.connection.pairingUrl,
-            expectedEnvironmentId: environmentId,
-          });
-          if (paired._tag !== "Success") throw squashAtomCommandFailure(paired);
-        } else {
-          if (
-            event.connection.kind === "relay" &&
-            event.connection.environmentId !== environmentId
-          ) {
-            throw new Error(m(msg("Could not start or connect to the sandbox.")));
-          }
-          const reconnect = catalogEntry.enabled
-            ? await runAtomCommand(appAtomRegistry, environmentCatalog.retryNow, environmentId)
-            : await runAtomCommand(appAtomRegistry, environmentCatalog.setEnabled, {
-                environmentId,
-                enabled: true,
-              });
-          if (reconnect._tag !== "Success") throw squashAtomCommandFailure(reconnect);
+      if (event.connection.kind === "pairing") {
+        const paired = await runAtomCommand(appAtomRegistry, connectExpectedPairingUrl, {
+          pairingUrl: event.connection.pairingUrl,
+          expectedEnvironmentId: environmentId,
+        });
+        if (paired._tag !== "Success") throw squashAtomCommandFailure(paired);
+      } else if (catalogEntry) {
+        if (event.connection.kind === "relay" && event.connection.environmentId !== environmentId) {
+          throw new Error(m(msg("Could not start or connect to the sandbox.")));
         }
+        const reconnect = catalogEntry.enabled
+          ? await runAtomCommand(appAtomRegistry, environmentCatalog.retryNow, environmentId)
+          : await runAtomCommand(appAtomRegistry, environmentCatalog.setEnabled, {
+              environmentId,
+              enabled: true,
+            });
+        if (reconnect._tag !== "Success") throw squashAtomCommandFailure(reconnect);
+      } else if (event.connection.kind === "relay") {
+        const registered = await runAtomCommand(
+          appAtomRegistry,
+          environmentCatalog.register,
+          new RelayConnectionRegistration({
+            target: new RelayConnectionTarget({
+              environmentId: (event.connection.environmentId as EnvironmentId) ?? environmentId,
+              label: event.sandboxName ?? name,
+            }),
+          }),
+        );
+        if (registered._tag !== "Success") throw squashAtomCommandFailure(registered);
       }
       await waitForSandboxEnvironmentReady(environmentId, event.sandboxName ?? name);
     } finally {

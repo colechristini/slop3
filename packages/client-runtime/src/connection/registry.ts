@@ -100,16 +100,6 @@ export class PlatformEnvironmentRemovalError extends Schema.TaggedError<Platform
   }
 }
 
-/** Stops a deleted sandbox's connection retrying while its threads stay readable here. */
-// Made when it is needed: the desktop app loads this module before its translations are set up.
-const deletedSandboxPause = () =>
-  new ConnectionBlockedError({
-    reason: "unsupported",
-    ...translatableDetail(
-      msg("This sandbox was deleted. Its threads stay readable on this device."),
-    ),
-  });
-
 /** A connection's last use is saved at most this often while it stays connected. */
 const ACTIVITY_WRITE_INTERVAL_MS = 60 * 60 * 1000;
 
@@ -167,6 +157,7 @@ export class EnvironmentRegistry extends Context.Service<
     ) => Effect.Effect<void>;
     readonly remove: (
       environmentId: EnvironmentId,
+      options?: { readonly recordRemoval?: boolean },
     ) => Effect.Effect<
       void,
       | Persistence.ConnectionPersistenceError
@@ -361,6 +352,7 @@ export const make = Effect.gen(function* () {
   const pinnedEnvironmentIds = yield* Ref.make<ReadonlySet<EnvironmentId>>(
     initialPinnedEnvironmentIds,
   );
+  const pausedDeletedSandboxIds = yield* Ref.make<ReadonlySet<EnvironmentId>>(new Set());
   const lastConnectedRoutes = yield* Ref.make<ReadonlyMap<EnvironmentId, string>>(
     initialLastConnectedRoutes,
   );
@@ -1110,6 +1102,7 @@ export const make = Effect.gen(function* () {
   /** Callers hold its lease lock. */
   const removeLocked = Effect.fn("EnvironmentRegistry.removeLocked")(function* (
     environmentId: EnvironmentId,
+    options?: { readonly recordRemoval?: boolean },
   ) {
     if ((yield* Ref.get(platformEnvironmentIds)).has(environmentId)) {
       return yield* new PlatformEnvironmentRemovalError({
@@ -1119,13 +1112,22 @@ export const make = Effect.gen(function* () {
     const entry = yield* getEntry(environmentId);
 
     yield* pullRequestRoutingPermissions.forget(environmentId);
-    yield* registrations.remove(environmentId);
+    yield* registrations.remove(
+      environmentId,
+      options?.recordRemoval === false ? { recordRemoval: false } : undefined,
+    );
     yield* Ref.update(persistedEnvironmentIds, (current) => {
       const next = new Set(current);
       next.delete(environmentId);
       return next;
     });
     yield* Ref.update(pinnedEnvironmentIds, (current) => {
+      if (!current.has(environmentId)) return current;
+      const next = new Set(current);
+      next.delete(environmentId);
+      return next;
+    });
+    yield* Ref.update(pausedDeletedSandboxIds, (current) => {
       if (!current.has(environmentId)) return current;
       const next = new Set(current);
       next.delete(environmentId);
@@ -1162,8 +1164,11 @@ export const make = Effect.gen(function* () {
     }
   });
 
-  const remove = Effect.fn("EnvironmentRegistry.remove")(function* (environmentId: EnvironmentId) {
-    return yield* withLeaseLock(environmentId, removeLocked(environmentId));
+  const remove = Effect.fn("EnvironmentRegistry.remove")(function* (
+    environmentId: EnvironmentId,
+    options?: { readonly recordRemoval?: boolean },
+  ) {
+    return yield* withLeaseLock(environmentId, removeLocked(environmentId, options));
   });
 
   const disconnectSsh = (environmentId: EnvironmentId, profile: SshConnectionProfile) =>
@@ -1560,10 +1565,45 @@ export const make = Effect.gen(function* () {
       }
     }
     const persisted = yield* Ref.get(persistedEnvironmentIds);
+    const persistedEntries = new Map(
+      [...(yield* SubscriptionRef.get(entries))].filter(([id]) => persisted.has(id)),
+    );
+    const cachedLocalThreadIds = new Set<EnvironmentId>();
+    if (options.isGone !== undefined) {
+      yield* Effect.forEach(
+        persistedEntries.keys(),
+        (environmentId) => {
+          if (
+            options.isGone?.(environmentId) !== true ||
+            options.hasLocalThreads?.(environmentId) === true
+          ) {
+            return Effect.void;
+          }
+          return cache.loadShell(environmentId).pipe(
+            Effect.tap((cached) =>
+              Effect.sync(() => {
+                if (
+                  Option.isSome(cached) &&
+                  (cached.value.threads.length > 0 || cached.value.archivedThreads.length > 0)
+                ) {
+                  cachedLocalThreadIds.add(environmentId);
+                }
+              }),
+            ),
+            Effect.ignore,
+          );
+        },
+        { concurrency: "unbounded", discard: true },
+      );
+    }
+    const hasLocalThreads =
+      options.hasLocalThreads === undefined && cachedLocalThreadIds.size === 0
+        ? undefined
+        : (environmentId: EnvironmentId) =>
+            options.hasLocalThreads?.(environmentId) === true ||
+            cachedLocalThreadIds.has(environmentId);
     const stale = selectStaleSandboxConnections({
-      entries: new Map(
-        [...(yield* SubscriptionRef.get(entries))].filter(([id]) => persisted.has(id)),
-      ),
+      entries: persistedEntries,
       activity: yield* Ref.get(connectionActivity),
       retentionDays: options.retentionDays,
       now,
@@ -1571,33 +1611,38 @@ export const make = Effect.gen(function* () {
       connecting,
       ...(options.sandboxIds === undefined ? {} : { sandboxIds: options.sandboxIds }),
       ...(options.isGone === undefined ? {} : { isGone: options.isGone }),
-      ...(options.hasLocalThreads === undefined
-        ? {}
-        : { hasLocalThreads: options.hasLocalThreads }),
+      ...(hasLocalThreads === undefined ? {} : { hasLocalThreads }),
     });
     yield* Effect.forEach(
       stale.stamp,
       (environmentId) => saveActivity({ environmentId, addedAt: now, estimated: true }),
       { discard: true },
     );
-    yield* Effect.forEach(
-      stale.pause,
-      (environmentId) => setCompatibility(environmentId, deletedSandboxPause()),
-      { discard: true },
-    );
-    // A sandbox listed again, or no longer known to be gone, may connect again.
-    for (const [environmentId, entry] of yield* SubscriptionRef.get(entries)) {
-      if (
-        entry.unsupportedReason === deletedSandboxPause().message &&
-        options.isGone?.(environmentId) !== true
-      ) {
-        yield* setCompatibility(environmentId, null);
+    const previousPaused = yield* Ref.get(pausedDeletedSandboxIds);
+    const nextPaused = new Set<EnvironmentId>();
+    for (const environmentId of stale.pause) {
+      nextPaused.add(environmentId);
+    }
+    const currentEntries = yield* SubscriptionRef.get(entries);
+    for (const environmentId of previousPaused) {
+      if (currentEntries.has(environmentId) && options.isGone?.(environmentId) === true) {
+        nextPaused.add(environmentId);
       }
     }
-    if (options.isAsleep !== undefined) {
+    yield* Ref.set(pausedDeletedSandboxIds, nextPaused);
+    // Park deleted sandboxes holding threads via standby rather than `unsupportedReason` so
+    // their cached threads remain readable, and never park an active connecting attempt as asleep.
+    if (options.isAsleep !== undefined || previousPaused.size > 0 || nextPaused.size > 0) {
       const isAsleep = options.isAsleep;
       for (const [environmentId, lease] of yield* SubscriptionRef.get(serviceScopes)) {
-        const standby = !keep.has(environmentId) && isAsleep(environmentId);
+        const pausedDeleted = nextPaused.has(environmentId);
+        const wasPausedDeleted = previousPaused.has(environmentId);
+        if (!pausedDeleted && !wasPausedDeleted && isAsleep === undefined) continue;
+        const standby =
+          pausedDeleted ||
+          (!keep.has(environmentId) &&
+            !connecting.has(environmentId) &&
+            isAsleep?.(environmentId) === true);
         yield* lease.supervisor.setStandby?.(standby) ?? Effect.void;
       }
     }
@@ -1615,7 +1660,7 @@ export const make = Effect.gen(function* () {
           ) {
             return false;
           }
-          yield* removeLocked(environmentId);
+          yield* removeLocked(environmentId, { recordRemoval: false });
           return true;
         }),
       ).pipe(

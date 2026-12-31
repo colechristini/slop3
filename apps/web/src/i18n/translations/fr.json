@@ -12848,7 +12848,6 @@
   "53ee08fddf40b283": "Kept out of chat, in private files this agent's commands can read across restarts, and saved for future requests in this project",
   "f44ca2463d5efef6": ["Saved \"", ["label"], "\" from earlier in this thread is available."],
   "189b06e78874b3a6": ["Saved \"", ["label"], "\" from this project is available."],
-  "bd28f7d3d2bdf9c8": "Cette sandbox a été supprimée. Ses fils restent lisibles sur cet appareil.",
   "43ca8882c7300323": "Outils S3 Code",
   "8e43dfa23e2c7bbe": "Renommer le projet",
   "8ffb29a9e16fd12e": ["Renommer ", ["project"]],

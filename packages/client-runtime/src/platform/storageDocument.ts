@@ -192,19 +192,20 @@ export function registerConnectionInCatalog(
   }
 }
 
-/** Records the removal, so T3 Connect discovery does not add the environment back. */
+/** Records the removal by default, so T3 Connect discovery does not add a user-removed environment back. */
 export function removeConnectionFromCatalog(
   document: ConnectionCatalogDocument,
   environmentId: EnvironmentId,
-  options?: { readonly preservePin?: boolean },
+  options?: { readonly preservePin?: boolean; readonly recordRemoval?: boolean },
 ): ConnectionCatalogDocument {
   const next = setRoutesInCatalog(document, environmentId, []);
+  const removedEnvironmentIds =
+    options?.recordRemoval === false
+      ? next.removedEnvironmentIds
+      : [...(next.removedEnvironmentIds ?? []).filter((id) => id !== environmentId), environmentId];
   return {
     ...next,
-    removedEnvironmentIds: [
-      ...(next.removedEnvironmentIds ?? []).filter((id) => id !== environmentId),
-      environmentId,
-    ],
+    ...(removedEnvironmentIds === undefined ? {} : { removedEnvironmentIds }),
     remoteDpopTokens: removeCatalogValue(
       next.remoteDpopTokens,
       (value) => value.environmentId,

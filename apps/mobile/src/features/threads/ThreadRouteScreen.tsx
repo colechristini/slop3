@@ -1,8 +1,13 @@
-import { threadSandboxAtom } from "../sandboxes/threadSandboxMenu";
+import { threadSandboxAtom, wakeThreadSandbox } from "../sandboxes/threadSandboxMenu";
 import { SandboxConnectionActions } from "../sandboxes/SandboxConnectionActions";
 import * as Dialog from "../../components/ui/Dialog";
 import { projectPanelPath } from "@t3tools/client-runtime/project-entry-path";
-import { type EnvironmentConnectionPhase } from "@t3tools/client-runtime/connection";
+import {
+  type EnvironmentConnectionPhase,
+  RelayConnectionRegistration,
+  RelayConnectionTarget,
+} from "@t3tools/client-runtime/connection";
+import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import { useRememberThreadProject } from "./useRememberThreadProject";
 import { useOpenPullRequest } from "../../native/useOpenPullRequest";
@@ -56,6 +61,9 @@ import {
   resolveProjectScripts,
 } from "@t3tools/shared/projectScripts";
 import { ScreenScrollView } from "../../components/ui/ScreenScrollView";
+import { environmentCatalog } from "../../connection/catalog";
+import { appAtomRegistry } from "../../state/atom-registry";
+import { relayEnvironmentDiscovery } from "../../state/relay";
 import { useConnectionsReady, workspaceConnections } from "../../state/workspace";
 import { useEnvironmentShellReadiness, useShellRemovedThread } from "../../state/shell";
 import { restoredNewTaskDraftKey } from "../../state/new-task-draft-key";
@@ -360,20 +368,68 @@ function ThreadUnavailableScreen(props: {
 }) {
   const gt = useGT();
   const sandbox = useAtomValue(threadSandboxAtom(props.environmentId));
+  const discovered = useAtomValue(
+    relayEnvironmentDiscovery.stateValueAtom,
+    (state) => state.environments.get(props.environmentId) ?? null,
+  );
+  const [connectingRelay, setConnectingRelay] = useState(false);
+  const autoWokeRef = useRef<EnvironmentId | null>(null);
+  const canAutoWakeSandbox = sandbox?.canWake === true && sandbox.waking !== true;
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- wakes a sleeping/unregistered sandbox once or refreshes relay discovery when opening a thread on an unavailable environment
+  useEffect(() => {
+    if (canAutoWakeSandbox) {
+      if (autoWokeRef.current === props.environmentId) return;
+      autoWokeRef.current = props.environmentId;
+      void wakeThreadSandbox(props.environmentId);
+      return;
+    }
+    if (props.reason !== "unknown-environment") return;
+    void runAtomCommand(appAtomRegistry, relayEnvironmentDiscovery.refresh, undefined, {
+      label: "thread-route:refresh-relay-discovery",
+      reportFailure: false,
+      reportDefect: false,
+    });
+  }, [canAutoWakeSandbox, props.environmentId, props.reason]);
+
   const retryTone = sandbox?.canWake || sandbox?.waking ? "secondary" : "primary";
   const { environment } = props;
   if (props.reason === "unknown-environment") {
+    const connectDiscovered = () => {
+      if (!discovered || connectingRelay) return;
+      setConnectingRelay(true);
+      void runAtomCommand(
+        appAtomRegistry,
+        environmentCatalog.register,
+        new RelayConnectionRegistration({
+          target: new RelayConnectionTarget({
+            environmentId: props.environmentId,
+            label: discovered.environment.label,
+          }),
+        }),
+        { label: "thread-route:connect-relay", reportFailure: false, reportDefect: false },
+      ).finally(() => setConnectingRelay(false));
+    };
     return (
       <ThreadRouteMessage
         environmentId={props.environmentId}
         title={gt`Environment not added`}
         detail={gt`Add it to open this thread.`}
       >
-        <ThreadRouteButton
-          tone={retryTone}
-          label={gt`Add environment`}
-          onPress={props.onAddEnvironment}
-        />
+        {discovered ? (
+          <ThreadRouteButton
+            tone={retryTone}
+            label={gt`Reconnect`}
+            busy={connectingRelay}
+            onPress={connectDiscovered}
+          />
+        ) : (
+          <ThreadRouteButton
+            tone={retryTone}
+            label={gt`Add environment`}
+            onPress={props.onAddEnvironment}
+          />
+        )}
       </ThreadRouteMessage>
     );
   }

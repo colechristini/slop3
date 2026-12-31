@@ -131,11 +131,16 @@ export function startOldSandboxConnectionPruning(options?: {
 }
 
 export async function forgetDeletedSandboxEnvironment(environmentId: EnvironmentId): Promise<void> {
-  await runAtomCommand(appAtomRegistry, environmentCatalog.remove, environmentId, {
-    label: "nitro:sandbox:forget-environment",
-    reportFailure: false,
-    reportDefect: false,
-  });
+  await runAtomCommand(
+    appAtomRegistry,
+    environmentCatalog.remove,
+    { environmentId, recordRemoval: false },
+    {
+      label: "nitro:sandbox:forget-environment",
+      reportFailure: false,
+      reportDefect: false,
+    },
+  );
 }
 
 /** Changes the address of a paired environment; its server sets its name. */

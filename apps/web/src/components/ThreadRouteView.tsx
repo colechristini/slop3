@@ -1,8 +1,14 @@
 import { SandboxConnectionActions } from "./sandbox/SandboxConnectionActions";
-import { useSandboxEnvironmentWake } from "../state/sandbox";
+import { useSandboxEnvironmentWake, wakeDisconnectedSandbox } from "../state/sandbox";
 import { useAtomValue } from "@effect/atom-react";
+import {
+  connectionErrorText,
+  RelayConnectionRegistration,
+  RelayConnectionTarget,
+} from "@t3tools/client-runtime/connection";
 import { parseScopedThreadKey, scopedThreadKey } from "@t3tools/client-runtime/environment";
 import { parseThreadKey, threadKey } from "@t3tools/client-runtime/state/entities";
+import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
 import {
   threadErrorText,
   type ThreadSyncError,
@@ -12,8 +18,8 @@ import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import * as Option from "effect/Option";
 import { Link, Navigate, useNavigate, useRouterState } from "@tanstack/react-router";
-import { T, useMessages } from "gt-react";
-import { useEffect, useState } from "react";
+import { T, useGT, useMessages } from "gt-react";
+import { useEffect, useRef, useState } from "react";
 
 import ChatView from "./ChatView";
 import { PoppedOutThreadState } from "./ThreadPopoutHost";
@@ -23,11 +29,13 @@ import { Button } from "./ui/button";
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyTitle } from "./ui/empty";
 import { SidebarInset } from "./ui/sidebar";
 import { useComposerDraftStore } from "../composerDraftStore";
+import { environmentCatalog } from "../connection/catalog";
 import { isElectron } from "../env";
 import { useSidebarPendingFileDropStore } from "../sidebarPendingFileDropStore";
 import { useThreadPopout } from "../threadPopoutStore";
 import { useAnyEnvironmentHiding, useQuietThreadShell } from "../state/entities";
 import { environmentUnreachableAtom, useEnvironmentPresentation } from "../state/presentation";
+import { relayEnvironmentDiscovery } from "../state/relay";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { useEnvironmentShellStatus } from "../state/shell";
 import { environmentThreadShells, threadFamilies, useEnvironmentThread } from "../state/threads";
@@ -253,7 +261,12 @@ export function ThreadRouteView({
       redirect = <Navigate to="/" replace />;
     }
   } else if (renderState === "unreachable" || (offShellBlocked && environmentUnreachable)) {
-    view = <UnreachableEnvironmentState environmentId={target.threadRef.environmentId} />;
+    view = (
+      <UnreachableEnvironmentState
+        environmentId={target.threadRef.environmentId}
+        background={background}
+      />
+    );
   } else if (hiddenByTagFilter) {
     redirect = <Navigate to="/" replace />;
   } else if (loadFailure !== null) {
@@ -261,7 +274,13 @@ export function ThreadRouteView({
       <ThreadLoadFailedState error={loadFailure} environmentId={target.threadRef.environmentId} />
     );
   } else if (renderState === "loading" && serverThreadShell === null) {
-    view = <UnreachableEnvironmentState environmentId={target.threadRef.environmentId} loading />;
+    view = (
+      <UnreachableEnvironmentState
+        environmentId={target.threadRef.environmentId}
+        loading
+        background={background}
+      />
+    );
   } else if (offShellBlocked) {
     // Before the shell bootstraps, a listed visible thread can still look off-shell.
     if (bootstrapComplete && unlistedThread !== null) redirect = <Navigate to="/" replace />;
@@ -321,32 +340,164 @@ function ThreadLoadFailedState({
 function UnreachableEnvironmentState({
   environmentId,
   loading = false,
+  background = false,
 }: {
   environmentId: EnvironmentId;
   loading?: boolean;
+  background?: boolean;
 }) {
+  const gt = useGT();
+  const messages = useMessages();
   const { presentation } = useEnvironmentPresentation(environmentId);
   const sandbox = useSandboxEnvironmentWake(environmentId);
+  const discovered = useAtomValue(
+    relayEnvironmentDiscovery.stateValueAtom,
+    (state) => state.environments.get(environmentId) ?? null,
+  );
   const phase = presentation?.connection.phase;
+  const entry = presentation?.entry;
   const showSandbox = sandbox.isSandbox && sandbox.sleepState !== "deleted";
-  if (loading && (!showSandbox || !phase || phase === "connected" || phase === "connecting"))
+  const hasEntry = entry !== undefined;
+  const entryEnabled = entry?.enabled === true;
+  const entrySupported = entry?.unsupportedReason === undefined;
+  const isAsleepOrDeleted = sandbox.sleepState === "asleep" || sandbox.sleepState === "deleted";
+  const canAutoWakeSandbox =
+    showSandbox && sandbox.canWake && !sandbox.isWaking && sandbox.sandboxName !== null;
+  const sandboxName = sandbox.sandboxName;
+  const [busy, setBusy] = useState(false);
+  const autoKickedRef = useRef<{
+    readonly environmentId: EnvironmentId;
+    readonly mode: "wake" | "discover" | "retry";
+  } | null>(null);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- triggers one immediate sandbox wake, reconnect, or relay discovery refresh per visit when opening a thread on a disconnected/unregistered environment
+  useEffect(() => {
+    if (background) return;
+    if (canAutoWakeSandbox && sandboxName !== null) {
+      if (
+        autoKickedRef.current?.environmentId === environmentId &&
+        autoKickedRef.current.mode === "wake"
+      ) {
+        return;
+      }
+      autoKickedRef.current = { environmentId, mode: "wake" };
+      void wakeDisconnectedSandbox(environmentId, sandboxName);
+      return;
+    }
+    if (!hasEntry) {
+      if (
+        autoKickedRef.current?.environmentId === environmentId &&
+        (autoKickedRef.current.mode === "discover" || autoKickedRef.current.mode === "wake")
+      ) {
+        return;
+      }
+      autoKickedRef.current = { environmentId, mode: "discover" };
+      void runAtomCommand(appAtomRegistry, relayEnvironmentDiscovery.refresh, undefined, {
+        label: "thread-route:refresh-relay-discovery",
+        reportFailure: false,
+        reportDefect: false,
+      });
+      return;
+    }
+    if (entryEnabled && entrySupported && phase === "reconnecting" && !isAsleepOrDeleted) {
+      if (
+        autoKickedRef.current?.environmentId === environmentId &&
+        (autoKickedRef.current.mode === "retry" || autoKickedRef.current.mode === "wake")
+      ) {
+        return;
+      }
+      autoKickedRef.current = { environmentId, mode: "retry" };
+      void runAtomCommand(appAtomRegistry, environmentCatalog.retryNow, environmentId, {
+        label: "thread-route:retry-environment",
+        reportFailure: false,
+        reportDefect: false,
+      });
+    }
+  }, [
+    background,
+    canAutoWakeSandbox,
+    entryEnabled,
+    entrySupported,
+    environmentId,
+    hasEntry,
+    isAsleepOrDeleted,
+    phase,
+    sandboxName,
+  ]);
+
+  if (loading && !sandbox.isWaking && (!phase || phase === "connected" || phase === "connecting")) {
     return null;
+  }
+
+  const canWakeSandbox = showSandbox && (sandbox.canWake || sandbox.isWaking);
+  const canConnectRelay = !hasEntry && discovered !== null && !canWakeSandbox;
+  const canReconnect =
+    hasEntry &&
+    entrySupported &&
+    phase !== "connected" &&
+    phase !== "connecting" &&
+    phase !== "unsupported";
+  const hasPrimaryAction = canWakeSandbox || canConnectRelay || canReconnect;
+  const connectionError = presentation
+    ? connectionErrorText(presentation.connection, messages)
+    : null;
+
+  const handleReconnect = () => {
+    if (busy) return;
+    setBusy(true);
+    const command = canConnectRelay
+      ? runAtomCommand(
+          appAtomRegistry,
+          environmentCatalog.register,
+          new RelayConnectionRegistration({
+            target: new RelayConnectionTarget({
+              environmentId,
+              label: discovered.environment.label,
+            }),
+          }),
+          { label: "thread-route:connect-relay", reportFailure: false, reportDefect: false },
+        )
+      : !entryEnabled
+        ? runAtomCommand(
+            appAtomRegistry,
+            environmentCatalog.setEnabled,
+            { environmentId, enabled: true },
+            { label: "thread-route:enable-environment", reportFailure: false, reportDefect: false },
+          )
+        : runAtomCommand(appAtomRegistry, environmentCatalog.retryNow, environmentId, {
+            label: "thread-route:retry-environment",
+            reportFailure: false,
+            reportDefect: false,
+          });
+    void command.finally(() => setBusy(false));
+  };
+
   return (
     <Empty className="flex-1">
       <EmptyHeader>
         <EmptyTitle>
-          <T>Thread unavailable</T>
+          {sandbox.isWaking ? gt`Waking sandbox…` : <T>Thread unavailable</T>}
         </EmptyTitle>
         <EmptyDescription>
-          <T>This thread is on an environment this app is not connected to.</T>
+          {connectionError ?? <T>This thread is on an environment this app is not connected to.</T>}
         </EmptyDescription>
       </EmptyHeader>
       <EmptyContent>
         <SandboxConnectionActions sandbox={sandbox} primary />
+        {canConnectRelay || canReconnect ? (
+          <Button
+            size="sm-touch"
+            variant={canWakeSandbox ? "outline" : "default"}
+            disabled={busy}
+            onClick={handleReconnect}
+          >
+            {canConnectRelay || !entryEnabled ? gt`Connect` : gt`Reconnect`}
+          </Button>
+        ) : null}
         <Button
           render={<Link to="/settings/connections" />}
           size="sm"
-          variant={showSandbox ? "ghost-muted" : "default"}
+          variant={hasPrimaryAction ? "ghost-muted" : "default"}
         >
           <T>Open Environments</T>
         </Button>

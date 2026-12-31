@@ -66,6 +66,7 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { useLocalStorage, writeLocalStorageValue } from "../hooks/useLocalStorage";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Atom from "effect/reactivity/Atom";
 import type * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import { useAtomValue } from "@effect/atom-react";
@@ -471,6 +472,11 @@ function recordDeletedSandboxEnvironmentIds(environmentIds: Iterable<Environment
   );
 }
 
+function hasHydratedShellState(environmentId: EnvironmentId): boolean {
+  if (typeof environmentShell.stateAtom !== "function") return true;
+  return !AsyncResult.isInitial(appAtomRegistry.get(environmentShell.stateAtom(environmentId)));
+}
+
 /**
  * Threads this client holds from an environment, cached or live. A deleted sandbox never
  * connects, so a shell that never loaded holds none.
@@ -492,6 +498,7 @@ function filterForgettableDeletedSandboxIds(
   return environmentIds.filter((environmentId) => {
     const entry = catalogEntries.get(environmentId);
     if (!entry || entry.target._tag === "PrimaryConnectionTarget") return false;
+    if (entry.enabled && !hasHydratedShellState(environmentId)) return false;
     return shouldForgetDeletedSandboxEnvironment({
       enabled: entry.enabled,
       threadCount: localThreadCount(environmentId),
@@ -509,11 +516,16 @@ function forgetDeletedSandboxEnvironments(environmentIds: ReadonlyArray<Environm
     if (!entry || entry.target._tag === "PrimaryConnectionTarget") continue;
     if (removingDeletedSandboxIds.has(environmentId)) continue;
     removingDeletedSandboxIds.add(environmentId);
-    void runAtomCommand(appAtomRegistry, environmentCatalog.remove, environmentId, {
-      label: "sandbox:forget-deleted-environment",
-      reportFailure: false,
-      reportDefect: false,
-    }).finally(() => {
+    void runAtomCommand(
+      appAtomRegistry,
+      environmentCatalog.remove,
+      { environmentId, recordRemoval: false },
+      {
+        label: "sandbox:forget-deleted-environment",
+        reportFailure: false,
+        reportDefect: false,
+      },
+    ).finally(() => {
       removingDeletedSandboxIds.delete(environmentId);
     });
   }
@@ -776,6 +788,17 @@ export const sandboxEnvironment = {
                   presentation.connection.phase === "connecting"
                 ) {
                   activeEnvironmentIds.add(id);
+                }
+              }
+              if (relayEnvironmentDiscovery.stateValueAtom) {
+                const relayState = appAtomRegistry.get(relayEnvironmentDiscovery.stateValueAtom);
+                for (const [id, discovered] of relayState.environments) {
+                  if (
+                    discovered.availability === "online" ||
+                    discovered.availability === "checking"
+                  ) {
+                    activeEnvironmentIds.add(id as EnvironmentId);
+                  }
                 }
               }
               const deletedIds = findDeletedSandboxEnvironmentIds({
@@ -1622,11 +1645,7 @@ function computeSandboxSleepStateSnapshot(input: {
     if (sandbox.s3EnvironmentId) {
       const s3EnvId = sandbox.s3EnvironmentId as EnvironmentId;
       const entry = catalogEntries.get(s3EnvId);
-      if (
-        entry &&
-        s3EnvId !== hostEnvironmentId &&
-        entry.target._tag !== "PrimaryConnectionTarget"
-      ) {
+      if (s3EnvId !== hostEnvironmentId && entry?.target._tag !== "PrimaryConnectionTarget") {
         sandboxNameByEnvironmentId.set(s3EnvId, sandbox.name);
         sandboxEntryByEnvironmentId.set(s3EnvId, sandbox);
         recordPresentation(sandbox.name, s3EnvId);
@@ -2001,7 +2020,7 @@ export function canWakeSandboxEnvironment(environmentId: EnvironmentId): boolean
 
 export function readDisconnectedSandbox(environmentId: EnvironmentId) {
   const entry = appAtomRegistry.get(environmentCatalog.catalogValueAtom).entries.get(environmentId);
-  if (!entry || entry.target._tag === "PrimaryConnectionTarget") return null;
+  if (entry?.target._tag === "PrimaryConnectionTarget") return null;
   const connection = appAtomRegistry.get(
     environmentPresentations.presentationAtom(environmentId),
   )?.connection;
@@ -2010,7 +2029,7 @@ export function readDisconnectedSandbox(environmentId: EnvironmentId) {
   const name =
     target?.sandboxName ??
     appAtomRegistry.get(persistedSandboxNamesAtom).get(environmentId) ??
-    extractSandboxNameFromCatalogEntry(entry);
+    (entry ? extractSandboxNameFromCatalogEntry(entry) : null);
   if (!name) return null;
   const hostEnvironmentId = target?.hostEnvironmentId ?? null;
   const canWake =
@@ -2087,8 +2106,7 @@ export function useSandboxEnvironmentWake(
     environmentId === null ? null : (sleepStates.byEnvironmentId.get(environmentId) ?? null);
   const isSandbox =
     environmentId !== null &&
-    catalogEntry !== undefined &&
-    catalogEntry.target._tag !== "PrimaryConnectionTarget" &&
+    catalogEntry?.target._tag !== "PrimaryConnectionTarget" &&
     hostEnvironmentId !== environmentId &&
     (isKnownSandbox || sandboxName !== null);
   const isWaking =

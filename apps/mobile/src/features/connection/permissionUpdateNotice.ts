@@ -8,22 +8,31 @@ import { whenProtectedDataAvailable } from "../../lib/protectedData";
 import { appAtomRegistry } from "../../state/atom-registry";
 import { projectEnvironmentPresentation } from "../../state/environments";
 import { sandboxNameScriptAtom } from "../../state/preferences";
+import { launchFreshAtom } from "../../state/launch-fresh";
 import { environmentPresentations } from "../../state/presentation";
 import { environmentSession } from "../../state/session";
 
 const storageKey = "t3code.permission-update.v1";
 
 const legacyPermissionEnvironmentsAtom = Atom.make((get) =>
-  [...get(environmentPresentations.presentationsAtom).entries()].flatMap(
-    ([environmentId, presentation]) => {
-      const session = get(environmentSession.sessionStateAtom(environmentId));
-      return session._tag === "Success" &&
-        !session.waiting &&
-        sessionHasLegacyPermissions(session.value)
-        ? [projectEnvironmentPresentation(environmentId, presentation, get(sandboxNameScriptAtom))]
-        : [];
-    },
-  ),
+  get(launchFreshAtom)
+    ? [...get(environmentPresentations.presentationsAtom).entries()].flatMap(
+        ([environmentId, presentation]) => {
+          const session = get(environmentSession.sessionStateAtom(environmentId));
+          return session._tag === "Success" &&
+            !session.waiting &&
+            sessionHasLegacyPermissions(session.value)
+            ? [
+                projectEnvironmentPresentation(
+                  environmentId,
+                  presentation,
+                  get(sandboxNameScriptAtom),
+                ),
+              ]
+            : [];
+        },
+      )
+    : [],
 ).pipe(Atom.withLabel("mobile:legacy-permission-environments"));
 
 async function loadDismissedEnvironmentIds(): Promise<Set<string>> {

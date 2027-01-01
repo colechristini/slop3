@@ -15,6 +15,7 @@ import {
   type OrchestrationV2ThreadHandoff,
 } from "@t3tools/contracts/orchestrationV2";
 import {
+  ORCHESTRATOR_MCP_TITLE_MAX_LENGTH,
   OrchestratorMcpFailure,
   type OrchestratorMcpThreadImportInput,
 } from "@t3tools/contracts/orchestratorMcp";
@@ -37,6 +38,7 @@ import * as HttpBody from "effect/http/HttpBody";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import { projectsWithRepository } from "@t3tools/shared/repositoryProjects";
+import { trimToCodeUnits } from "@t3tools/shared/String";
 
 import { runtimeModeRank } from "../../mcp/delegatedTaskModes.ts";
 import type * as McpInvocationContext from "../../mcp/McpInvocationContext.ts";
@@ -54,12 +56,12 @@ import { forkParked } from "../../serverActivation.ts";
 import * as TaskFolders from "../../workspace/TaskFolders.ts";
 import * as PeerForwarding from "../PeerForwarding.ts";
 import * as PeerLinks from "../PeerLinks.ts";
-import { isPeerTransportFailure } from "../PeerMcpClient.ts";
+import { fromLinkError, isPeerTransportFailure } from "../PeerMcpClient.ts";
 import * as HandoffGit from "./HandoffGit.ts";
 import {
   collectSubagentCheckouts,
   collectTrackedFoldersForThread,
-  readHandoffConversation,
+  handoffConversation,
   setThreadHandoffState,
   SUBAGENTS_STILL_WORK,
   subagentReports,
@@ -148,7 +150,15 @@ const stillFenced = (threadId: ThreadId) =>
     ? "This thread arrived over a limited link. Its user here makes it a normal thread before it can move on."
     : "This thread was started over a limited link, so it cannot move to another machine.";
 
-// An older peer can omit the group or pin, but must not silently lose the branches.
+const CONTEXT_LEFT_NOTICE =
+  " Context attached to earlier messages, such as review comments and terminal excerpts, did not arrive because S3 Code on this machine is older. Ask the user for it if you need it.";
+
+const importTitle = (title: string): string =>
+  trimToCodeUnits(title, ORCHESTRATOR_MCP_TITLE_MAX_LENGTH) ||
+  // One grapheme can exceed the limit, and the import refuses an empty title.
+  title.trim().slice(0, ORCHESTRATOR_MCP_TITLE_MAX_LENGTH).toWellFormed().trimEnd();
+
+// An older peer can omit the group, pin or message context, but must not silently lose the branches.
 const refusesArgument = (failure: OrchestratorMcpFailure, name: string) =>
   failure.code === "invalid_request" &&
   /^Invalid parameters for tool 't3_thread_import': Unknown arguments? (.+?)\. Accepted arguments: /
@@ -382,29 +392,10 @@ const make = Effect.gen(function* () {
     },
     beforeSend?: (attachmentId: string) => Effect.Effect<void, ThreadHandoffError>,
   ) {
-    const mimeType =
-      packed.snapshot === undefined ? "application/x-tar" : "application/x-git-bundle";
-    const prepared = yield* forwarding
-      .call(scope, AttachmentToolkit.tools.t3_attachment_prepare_upload, environmentId, {
-        upload: {
-          type: "file",
-          name:
-            packed.snapshot === undefined
-              ? "scratch.tar"
-              : `${packed.snapshot.slice(0, 12)}.bundle`,
-          mimeType,
-          sizeBytes: packed.bundleBytes,
-        },
-      })
-      .pipe(Effect.mapError(fromRemote));
     const resolved = yield* links
       .resolve(environmentId)
-      .pipe(
-        Effect.mapError(
-          (error) => new ThreadHandoffError({ reason: "failed", message: error.message }),
-        ),
-      );
-    const bytes = yield* fileSystem.readFile(packed.bundlePath).pipe(
+      .pipe(Effect.mapError((error) => fromRemote(fromLinkError(error))));
+    const bundle = yield* fileSystem.readFile(packed.bundlePath).pipe(
       Effect.mapError(
         (cause) =>
           new ThreadHandoffError({
@@ -414,6 +405,25 @@ const make = Effect.gen(function* () {
           }),
       ),
     );
+    if (bundle.byteLength !== packed.bundleBytes) {
+      return yield* new ThreadHandoffError({
+        reason: "failed",
+        message: "The bundle changed before it could be uploaded.",
+      });
+    }
+    const { bytes, name, mimeType } =
+      packed.snapshot === undefined
+        ? yield* HandoffScratch.forUpload(bundle, resolved.capabilities.scratchHandoffGzip === true)
+        : {
+            bytes: bundle,
+            name: `${packed.snapshot.slice(0, 12)}.bundle`,
+            mimeType: "application/x-git-bundle",
+          };
+    const prepared = yield* forwarding
+      .call(scope, AttachmentToolkit.tools.t3_attachment_prepare_upload, environmentId, {
+        upload: { type: "file", name, mimeType, sizeBytes: bytes.byteLength },
+      })
+      .pipe(Effect.mapError(fromRemote));
     if (beforeSend) yield* beforeSend(prepared.attachmentId);
     const response = yield* httpClient
       .execute(
@@ -609,6 +619,14 @@ const make = Effect.gen(function* () {
           : extras.some((extra) => extra.commit !== null && extra.lfs)
             ? ` Some moved subagent branches contain Git LFS pointers. ${LFS_DOWNLOAD_GUIDANCE}`
             : "";
+      const promptWith = (notice: string) =>
+        continuation.slice(0, 120_000 - notice.length) + notice;
+      const messagesToMove = yield* handoffConversation(
+        threads,
+        threadId,
+        subagentReports(subagents, extras),
+        { hereId, destination: handoff },
+      );
       const importArgs = {
         source: {
           environmentId: hereId,
@@ -616,26 +634,23 @@ const make = Effect.gen(function* () {
           handoffId: handoff.handoffId,
         },
         ...(scratch === undefined ? { projectId } : {}),
-        title: thread.title,
+        title: importTitle(thread.title),
         modelSelection: thread.modelSelection,
         runtimeMode: yield* modeWithinLink(handoff.environmentId, thread.runtimeMode),
         interactionMode: thread.interactionMode,
-        messages: yield* readHandoffConversation(
-          threads,
-          threadId,
-          subagentReports(subagents, extras),
-        ),
-        continuationPrompt: continuation.slice(0, 120_000 - lfsNotice.length) + lfsNotice,
+        messages: messagesToMove(true),
+        continuationPrompt: promptWith(lfsNotice),
         ...(subagentBranches.length === 0 ? {} : { subagentBranches }),
         ...(bundle === undefined ? {} : { bundle }),
       };
-      const placement: Pick<OrchestratorMcpThreadImportInput, "group" | "pin"> = {
+      const optional: Pick<OrchestratorMcpThreadImportInput, "group" | "pin" | "messageContext"> = {
         ...(thread.group ? { group: thread.group } : {}),
         ...(thread.pinnedAt
           ? { pin: { pinnedAt: thread.pinnedAt, orderKey: thread.pinOrderKey ?? null } }
           : {}),
+        ...(importArgs.messages.some((message) => message.context) ? { messageContext: true } : {}),
       };
-      const importWith = (args: typeof importArgs & typeof placement) =>
+      const importWith = (args: typeof importArgs & typeof optional) =>
         Effect.suspend(() =>
           forwarding.call(
             scope,
@@ -644,17 +659,27 @@ const make = Effect.gen(function* () {
             scratch === undefined ? args : { ...args, scratch },
           ),
         );
-      const sendImport = importWith({ ...importArgs, ...placement }).pipe(
+      const sendImport = importWith({ ...importArgs, ...optional }).pipe(
         Effect.catchIf(
           (error) =>
-            (refusesArgument(error, "group") || refusesArgument(error, "pin")) &&
+            (refusesArgument(error, "group") ||
+              refusesArgument(error, "pin") ||
+              refusesArgument(error, "messageContext")) &&
             !refusesArgument(error, "subagentBranches"),
           (error) => {
-            const { group, pin } = placement;
+            const { group, pin, messageContext } = optional;
             return importWith({
               ...importArgs,
               ...(group && !refusesArgument(error, "group") ? { group } : {}),
               ...(pin && !refusesArgument(error, "pin") ? { pin } : {}),
+              ...(refusesArgument(error, "messageContext")
+                ? {
+                    messages: messagesToMove(false),
+                    continuationPrompt: promptWith(lfsNotice + CONTEXT_LEFT_NOTICE),
+                  }
+                : messageContext
+                  ? { messageContext }
+                  : {}),
             });
           },
         ),
@@ -1004,6 +1029,16 @@ const make = Effect.gen(function* () {
           message: "Only an agent running in an S3 thread can ask to move it.",
         });
       }
+      if (
+        input.environmentId === hereId ||
+        (input.environmentId === undefined && input.projectId !== undefined)
+      ) {
+        return yield* new ThreadHandoffError({
+          reason: "refused",
+          message:
+            "This tool only moves threads to another machine; projectId needs that machine's environmentId. To change the project on this machine, tell the user to choose Move to project… from the thread's menu once your turn ends. Side chats and subagents cannot change projects.",
+        });
+      }
       const threadId = scope.thread.threadId;
       const records = yield* threads
         .getThreadRecords(threadId, ["runs"], { runStatuses: ThreadManagement.ACTIVE_RUN_STATUSES })
@@ -1077,7 +1112,9 @@ const make = Effect.gen(function* () {
   const start: ThreadHandoff["Service"]["start"] = Effect.fn("ThreadHandoff.start")(
     function* (input) {
       const records = yield* threads
-        .getThreadRecords(input.threadId, ["runs"])
+        .getThreadRecords(input.threadId, ["runs"], {
+          runStatuses: ORCHESTRATION_V2_HANDOFF_BLOCKING_RUN_STATUSES,
+        })
         .pipe(Effect.mapError(notFound));
       const thread = records.thread;
       if (thread.archivedAt !== null) {
@@ -1110,8 +1147,10 @@ const make = Effect.gen(function* () {
           message: "This request to move the thread was already answered.",
         });
       }
-      const link = (yield* links.list.pipe(Effect.orElseSucceed(() => []))).find(
-        (candidate) => candidate.environmentId === input.environmentId,
+      // The move keeps this label for good, so the machine is asked for its current one.
+      const link = yield* links.summary(input.environmentId).pipe(
+        Effect.map(Option.getOrUndefined),
+        Effect.orElseSucceed(() => undefined),
       );
       if (link === undefined) {
         return yield* new ThreadHandoffError({
@@ -1131,9 +1170,7 @@ const make = Effect.gen(function* () {
         projectHint,
       );
       const handoffId = (yield* random.uuidV4()).replaceAll("-", "");
-      const busy = records.runs.some((run) =>
-        ORCHESTRATION_V2_HANDOFF_BLOCKING_RUN_STATUSES.some((status) => status === run.status),
-      );
+      const busy = records.runs.length > 0;
       const base = {
         handoffId,
         environmentId: input.environmentId,

@@ -52,6 +52,8 @@ function sessionHasOperateScope(result: AsyncResult.AsyncResult<AuthSessionState
 }
 
 export function createThreadRowPermissionsAtom(input: {
+  /** Until it is true every environment has the defaults, and no session is asked for. */
+  readonly launchFreshAtom: Atom.Atom<boolean>;
   readonly environmentIdsAtom: Atom.Atom<Iterable<EnvironmentId>>;
   readonly configsAtom: Atom.Atom<ReadonlyMap<EnvironmentId, ServerConfig>>;
   readonly sessionStateAtom: (
@@ -63,10 +65,9 @@ export function createThreadRowPermissionsAtom(input: {
 }): Atom.Atom<ReadonlyMap<EnvironmentId, ThreadRowPermissions>> {
   let previous = new Map<EnvironmentId, ThreadRowPermissions>();
   return Atom.make((get) => {
-    const configs = get(input.configsAtom);
-    const next = new Map<EnvironmentId, ThreadRowPermissions>();
-    let changed = false;
-    for (const environmentId of get(input.environmentIdsAtom)) {
+    const configs = get(input.launchFreshAtom) ? get(input.configsAtom) : null;
+    const permissionsOf = (environmentId: EnvironmentId): ThreadRowPermissions => {
+      if (configs === null) return DEFAULT_THREAD_ROW_PERMISSIONS;
       const session = get(input.sessionStateAtom(environmentId));
       const config = configs.get(environmentId);
       const canOperateThread = sessionHasOperateScope(session);
@@ -78,7 +79,7 @@ export function createThreadRowPermissionsAtom(input: {
         !canLocalArchiveOrDelete &&
         !sessionDeniesScope(session, AuthOrchestrationOperateScope) &&
         !canOperateThread;
-      const computed: ThreadRowPermissions = {
+      return {
         canOperateThread,
         triageOnly,
         canLocalArchiveOrDelete,
@@ -90,6 +91,11 @@ export function createThreadRowPermissionsAtom(input: {
           get(input.moveThreadPermissionAtom(environmentId)) && offersLinkedEnvironments(config),
         canGroupThreads: canOperateThread && config?.settings.threadGroupsEnabled === true,
       };
+    };
+    const next = new Map<EnvironmentId, ThreadRowPermissions>();
+    let changed = false;
+    for (const environmentId of get(input.environmentIdsAtom)) {
+      const computed = permissionsOf(environmentId);
       const prior = previous.get(environmentId);
       if (prior !== undefined && samePermissions(prior, computed)) {
         next.set(environmentId, prior);

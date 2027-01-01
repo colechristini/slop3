@@ -149,12 +149,10 @@ function MountedProviderSignInDialog(props: {
               environmentId={request.environmentId}
               instanceId={request.instanceId}
               provider={provider}
-              mode="managed"
               enabled={provider.enabled}
               readOnly={false}
               autoStart
               onAutoStartConsumed={noop}
-              onModeChange={noop}
             />
           ) : provider ? (
             <ProviderAuthenticationSection

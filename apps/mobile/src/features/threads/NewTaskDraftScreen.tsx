@@ -90,6 +90,7 @@ import {
   useRemoteEnvironmentRuntime,
 } from "../../state/use-remote-environment-registry";
 import { useNewTaskFlow } from "./new-task-flow-provider";
+import { useNewTaskProjectScopes } from "./use-new-task-project-scopes";
 import {
   nextEnvironmentId,
   useHardwareKeyboardCommand,
@@ -224,7 +225,8 @@ export function NewTaskDraftScreen(props: {
   const currentRoute = useRoute();
   const flowKey = newTaskFlowKey(currentRoute);
   const { getShare, isLoading: isIncomingShareInboxLoading } = useIncomingShare();
-  const { projectScopes, selectedProject, selectedProjectKey, setProject } = flow;
+  const { selectedProject, selectedProjectKey, setProject } = flow;
+  const projectScopes = useNewTaskProjectScopes();
   // selectedProject falls back to the environment's first project; remember only a chosen one.
   const hasExplicitProject =
     selectedProject !== null &&
@@ -453,14 +455,21 @@ export function NewTaskDraftScreen(props: {
   const isImportingContext = flow.draftKey ? contextImports[flow.draftKey] === true : false;
   const isComposerInteractionLocked =
     isIncomingShareTransferPending || flow.submitting || isImportingContext;
-  const { environments, selectedEnvironmentId, switchEnvironment, switchingToEnvironmentId } = flow;
+  const {
+    environments,
+    machineLocked,
+    selectedEnvironmentId,
+    switchEnvironment,
+    switchingToEnvironmentId,
+  } = flow;
   const cycleEnvironment = () => {
     if (isComposerInteractionLocked) return true;
     const next = nextEnvironmentId(environments, switchingToEnvironmentId ?? selectedEnvironmentId);
     if (next !== null) void switchEnvironment(next);
     return true;
   };
-  const cycleEnvironmentCommands = environments.length > 1 ? (["cycleHost"] as const) : [];
+  const cycleEnvironmentCommands =
+    isFocused && environments.length > 1 && !machineLocked ? (["cycleHost"] as const) : [];
   useHardwareKeyboardCommand(cycleEnvironmentCommands, cycleEnvironment);
   const preventRemove =
     (isIncomingShareHoldingRoute && !isProjectPickerReturnActive) || flow.submitting;
@@ -937,6 +946,7 @@ export function NewTaskDraftScreen(props: {
       label={selectedEnvironmentLabel}
       machineKind={resolveEnvironmentMachineKind(selectedEnvironmentServerConfig)}
       disabled={isComposerInteractionLocked}
+      locked={machineLocked}
       onChooseEnvironment={() => openContextPicker("NewTaskEnvironment")}
     />
   );

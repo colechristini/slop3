@@ -6,18 +6,11 @@ import {
 } from "@t3tools/client-runtime/state/project-grouping";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 
-import { hasPendingKeys } from "../components/chat/pendingKeys";
-import { countPreparingComposerImages } from "../components/chat/preparingComposerImages";
 import { carryFanoutSelections } from "../components/chat/useDraftEnvironmentRouting";
 import { hasActiveSandboxDispatch } from "../components/chat/sandboxDispatchStore";
-import {
-  composerDraftHasUserContent,
-  composerTargetKey,
-  type DraftId,
-  useComposerDraftStore,
-} from "../composerDraftStore";
+import { type DraftId, useComposerDraftStore } from "../composerDraftStore";
+import { draftHasUnsentWork } from "./draftHasUnsentWork";
 import { getClientSettings } from "../hooks/useSettings";
-import { hasActiveVoiceInput } from "../speech/voiceInputSession";
 import { trackPendingWorkspaceDefault } from "./draftWorkspaceDefaults";
 import { retargetDraftWorkspace } from "./retargetDraftWorkspace";
 import { seedDraftModelSelection } from "./seedDraftModelSelection";
@@ -37,10 +30,7 @@ export function moveDraftToProject(draftId: DraftId, project: EnvironmentProject
     hasActiveSandboxDispatch(draftId) ||
     (session.environmentId !== project.environmentId &&
       pastedSecretReferenceFiles(draft?.prompt ?? "").length > 0) ||
-    (!composerDraftHasUserContent(draft) &&
-      countPreparingComposerImages(composerTargetKey(draftId)) === 0 &&
-      !hasPendingKeys(composerTargetKey(draftId)) &&
-      !hasActiveVoiceInput(composerTargetKey(draftId)))
+    !draftHasUnsentWork(draftId)
   ) {
     return false;
   }

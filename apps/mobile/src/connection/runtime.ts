@@ -14,6 +14,7 @@ import * as Atom from "effect/reactivity/Atom";
 import type { FoundationHotModule } from "../lib/foundation-fast-refresh";
 import { hotSwappableAtomRuntime } from "../lib/hot-swappable-atom-runtime";
 import * as Runtime from "../lib/runtime";
+import * as NativeWebSocket from "../native/nativeWebSocket";
 import { appAtomRegistry } from "../state/atom-registry";
 import * as BackgroundActivity from "./background-activity";
 import * as ConnectionPlatform from "./platform";
@@ -58,8 +59,12 @@ const layerProvidedClientConnection = layerClientState.pipe(
   Layer.provideMerge(layerSnapshotLoader),
   Layer.provideMerge(
     Connection.layerWithOptions({
-      routeOrder: Platform.OS === "android" ? "saved" : "responsive",
+      // Android stops the timers that a route race needs while the app is closed.
+      routeOrder: Platform.OS === "android" ? "responsive-in-foreground" : "responsive",
       ...serverConfigOptions,
+      skipConnectedStatusChecks: true,
+      // Bearer pairings keep tickets: they connect today through proxies that drop upgrade headers.
+      ...(NativeWebSocket.supportsHeaders ? { directWebSocketHeaders: "dpop" as const } : {}),
       // Exceeds the server's 20 s heartbeat so healthy idle sockets send no client Ping frames,
       // letting mobile radios sleep for the full 20 s window.
       pingInterval: "25 seconds",

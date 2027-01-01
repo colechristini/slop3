@@ -46,7 +46,9 @@ export const environmentDisplayLabelsAtom = Atom.make((get): ReadonlyMap<Environ
 }).pipe(Atom.withLabel("nitro:environment-display-labels"));
 export const mcpFailuresByEnvironmentAtom = createMcpFailuresAtom(environmentPresentations);
 
-export const environmentShell = createEnvironmentShellAtoms(connectionAtomRuntime);
+export const environmentShell = createEnvironmentShellAtoms(connectionAtomRuntime, {
+  hostAnsweredAtom: environmentCatalog.hostAnsweredAtom,
+});
 export const environmentSnapshotAtom = createEnvironmentSnapshotAtom(environmentShell.stateAtom);
 
 export const isDeletedSandboxEnvironmentAtom = Atom.family((environmentId: EnvironmentId) =>

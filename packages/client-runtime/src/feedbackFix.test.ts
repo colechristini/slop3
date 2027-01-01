@@ -7,6 +7,7 @@ const request = "76caaf49-1500-4a43-9eb8-63c12b53af7f";
 const next = "b9106ce2-8424-464b-8c58-fc88c864b490";
 const session = (claims: Record<string, string> = {}) => ({
   accountId: "user_one",
+  signIn: Effect.succeedNone,
   readClerkToken: () =>
     Effect.succeed(
       "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9." +

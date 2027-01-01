@@ -22,6 +22,7 @@ import { pinOrderKeyBetween } from "@t3tools/client-runtime/state/thread-sort";
 import { appAtomRegistry } from "../../state/atom-registry";
 import { sandboxDisplayName } from "../../state/preferences";
 import { environmentServerConfigsAtom } from "../../state/server";
+import { startupListSettingsAtom } from "../../state/startup-shells";
 import { connectedEnvironmentIdsAtom } from "../../state/presentation";
 import { forgetDeletedSandboxEnvironment, isDeletedSandboxEnvironment } from "../../state/sandbox";
 import { readEnvironmentScope, readEnvironmentScopeDenied } from "../../state/session";
@@ -64,6 +65,17 @@ function isUnavailableUnsettleError(cause: Cause.Cause<unknown>): boolean {
 
 function environmentConfigLoaded(environmentId: EnvironmentThreadShell["environmentId"]) {
   return appAtomRegistry.get(environmentServerConfigsAtom).has(environmentId);
+}
+
+/**
+ * Every environment whose config was ever read settles and snoozes. A launch has the rows and their
+ * swipes before the config (`threadListSnoozePresetsAtom`), so what the last one stored counts too.
+ */
+function environmentSupportsTriage(environmentId: EnvironmentThreadShell["environmentId"]) {
+  return (
+    environmentConfigLoaded(environmentId) ||
+    appAtomRegistry.get(startupListSettingsAtom).has(environmentId)
+  );
 }
 
 function environmentSupportsAutoSettleOptOut(
@@ -229,9 +241,9 @@ function useThreadActionExecutor(
       const wakeableSandbox =
         action === "unsettle" && canWakeSandboxEnvironment(thread.environmentId);
       if (
-        (action === "settle" && !environmentConfigLoaded(thread.environmentId)) ||
+        (action === "settle" && !environmentSupportsTriage(thread.environmentId)) ||
         (action === "unsettle" &&
-          !environmentConfigLoaded(thread.environmentId) &&
+          !environmentSupportsTriage(thread.environmentId) &&
           !wakeableSandbox)
       ) {
         Dialog.alert(
@@ -536,7 +548,7 @@ export function useThreadListActions(): {
           case "unsnooze":
             return unsnoozeThread(thread);
           case "pin":
-            return pinThread(thread, step.orderKey);
+            return pinThread(thread, step.orderKey, true);
           case "reorderActive": {
             const result = await reorderActiveMutation({
               environmentId: thread.environmentId,
@@ -673,7 +685,7 @@ export function useThreadListActions(): {
     }
     snoozeInFlightThreadKeys.current.add(key);
     return (async () => {
-      if (!environmentConfigLoaded(thread.environmentId)) {
+      if (!environmentSupportsTriage(thread.environmentId)) {
         Dialog.alert(
           m(msg("Could not snooze thread")),
           m(
@@ -744,7 +756,7 @@ export function useThreadListActions(): {
     }
     snoozeInFlightThreadKeys.current.add(key);
     return (async () => {
-      if (!environmentConfigLoaded(thread.environmentId)) {
+      if (!environmentSupportsTriage(thread.environmentId)) {
         Dialog.alert(
           m(msg("Could not wake thread")),
           m(
@@ -788,9 +800,16 @@ export function useThreadListActions(): {
     onSucceeded?: (value: unknown) => void,
   ) =>
     (await executeAction("unsettle", thread, undefined, restoreUnsettledAt, onSucceeded)) === true;
-  const pinThread = async (thread: EnvironmentThreadShell, restoreOrderKey?: string | null) => {
-    if (!checkThreadOperationPermission(m, thread, m(msg("Could not pin thread")))) return false;
-    if (!environmentConfigLoaded(thread.environmentId)) {
+  const pinThread = async (
+    thread: EnvironmentThreadShell,
+    restoreOrderKey?: string | null,
+    /** A launch can settle a pinned thread before it has read the config, or this session. */
+    isUndo = false,
+  ) => {
+    if (!checkThreadOperationPermission(m, thread, m(msg("Could not pin thread")), isUndo)) {
+      return false;
+    }
+    if (!(isUndo ? environmentSupportsTriage : environmentConfigLoaded)(thread.environmentId)) {
       Dialog.alert(
         m(msg("Could not pin thread")),
         m(
@@ -1188,7 +1207,7 @@ export function useThreadListActions(): {
         failures.push(m(msg("This connection cannot change threads.")));
         continue;
       }
-      if (!environmentConfigLoaded(thread.environmentId)) {
+      if (!environmentSupportsTriage(thread.environmentId)) {
         failures.push(
           m(
             msg(
@@ -1258,7 +1277,7 @@ export function useThreadListActions(): {
         continue;
       }
       if (
-        !environmentConfigLoaded(thread.environmentId) &&
+        !environmentSupportsTriage(thread.environmentId) &&
         !canWakeSandboxEnvironment(thread.environmentId)
       ) {
         failures.push(
@@ -1359,7 +1378,7 @@ export function useThreadListActions(): {
         failures.push(m(msg("This connection cannot change threads.")));
         continue;
       }
-      if (!environmentConfigLoaded(thread.environmentId)) {
+      if (!environmentSupportsTriage(thread.environmentId)) {
         failures.push(
           m(
             msg(
@@ -1449,7 +1468,7 @@ export function useThreadListActions(): {
         failures.push(m(msg("This connection cannot change threads.")));
         continue;
       }
-      if (!environmentConfigLoaded(thread.environmentId)) {
+      if (!environmentSupportsTriage(thread.environmentId)) {
         failures.push(
           m(
             msg(

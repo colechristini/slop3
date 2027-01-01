@@ -28,6 +28,7 @@ import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { environmentCatalog } from "../connection/catalog";
 import { connectionAtomRuntime } from "../connection/runtime";
 import { htmlRenderDatabaseCache } from "../lib/htmlRenderDatabaseCache";
+import { whenLaunchQuietOnScreen } from "../lib/launchSettled";
 import { projectFaviconDatabaseCache } from "../lib/projectFaviconDatabaseCache";
 import { type AssetUrlState, deriveAssetUrlState } from "./asset-url-state";
 import { appAtomRegistry } from "./atom-registry";
@@ -51,6 +52,7 @@ export const htmlRenderDocumentAtom = createHtmlRenderDocumentAtomFamily({
 export const projectFaviconUrlAtom = createProjectFaviconUrlAtomFamily({
   runtime: connectionAtomRuntime,
   imageCache: projectFaviconDatabaseCache,
+  beforeMint: Effect.promise(whenLaunchQuietOnScreen),
   projectClones: environmentProjectCloneListAtom,
 });
 

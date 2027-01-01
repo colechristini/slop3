@@ -47,7 +47,7 @@ import {
   sandboxNameScriptAtom,
 } from "../../state/environments.ts";
 import { appAtomRegistry } from "../../state/registry.ts";
-import { readEnvironmentScope } from "../../state/server.ts";
+import { readEnvironmentScope, serverEnvironment } from "../../state/server.ts";
 import { environmentOperateScopesAtom } from "../../state/threadList.ts";
 import {
   environmentThreadShells,
@@ -70,9 +70,6 @@ const orchestration = createOrchestrationEnvironmentAtoms(connectionAtomRuntime,
 
 const archivedSnapshotAtom = (environmentId: EnvironmentId) =>
   orchestration.archivedShellSnapshot({ environmentId, input: {} });
-
-// The trial has no thread-tag filter setting, so no tag hides a thread.
-const NO_HIDDEN_TAGS = Atom.make<ReadonlyArray<string> | null>(null);
 
 const localArchivedSnapshotAtom = Atom.family((environmentId: EnvironmentId) =>
   Atom.make((get): OrchestrationV2ArchivedShellSnapshot | null => {
@@ -100,7 +97,7 @@ const localArchivedSnapshotAtom = Atom.family((environmentId: EnvironmentId) =>
 const archivedSnapshotsAtom = createArchivedThreadSnapshotsAtomFamily({
   getSnapshotAtom: archivedSnapshotAtom,
   getLocalSnapshotAtom: localArchivedSnapshotAtom,
-  hiddenThreadTagsAtom: () => NO_HIDDEN_TAGS,
+  hiddenThreadTagsAtom: serverEnvironment.hiddenThreadTagsAtom,
   hiddenThreadKeysAtom: environmentThreadShells.hiddenThreadKeysAtom,
   liveThreadRefsAtom: environmentThreadShells.threadRefsAtom,
   anyEnvironmentHidingAtom: environmentThreadShells.anyEnvironmentHidingAtom,

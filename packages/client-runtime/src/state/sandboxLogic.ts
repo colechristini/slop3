@@ -8,6 +8,8 @@ import {
   sandboxNameFromLabel,
 } from "@t3tools/contracts/sandbox";
 import { type EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { type ManagedPolicySummary } from "@t3tools/contracts/managedPolicy";
+import { type ServerSettings, type ServerSettingsPatch } from "@t3tools/contracts/settings";
 import {
   mergeSandboxProviders,
   validateSandboxProviderName,
@@ -953,4 +955,31 @@ export function collectSandboxProviders(
     }
   }
   return mergeSandboxProviders(...groups);
+}
+
+export interface SandboxInheritedSettingsTarget {
+  readonly settings?: Pick<ServerSettings, "enableAgentLinkedEnvironments"> | null | undefined;
+  readonly managedPolicy?: ManagedPolicySummary | null | undefined;
+}
+
+/**
+ * Resolves the settings patch a sandbox inherits when opened or woken from a host environment.
+ * Only non-default preferences (`enableAgentLinkedEnvironments: false`) are pushed so an
+ * explicit per-sandbox disable is not overwritten back to the default on reconnect.
+ */
+export function inheritedSandboxServerSettingsPatch(input: {
+  readonly source: SandboxInheritedSettingsTarget | null | undefined;
+  readonly fallbackSources?: ReadonlyArray<SandboxInheritedSettingsTarget | null | undefined>;
+  readonly sandbox: SandboxInheritedSettingsTarget | null | undefined;
+}): ServerSettingsPatch | null {
+  if (!input.sandbox?.settings) return null;
+  if (input.sandbox.managedPolicy?.limits?.linkedEnvironments === false) return null;
+  if (input.sandbox.settings.enableAgentLinkedEnvironments === false) return null;
+  const sourceDisabled =
+    input.source?.settings !== null && input.source?.settings !== undefined
+      ? input.source.settings.enableAgentLinkedEnvironments === false
+      : (input.fallbackSources?.some(
+          (candidate) => candidate?.settings?.enableAgentLinkedEnvironments === false,
+        ) ?? false);
+  return sourceDisabled ? { enableAgentLinkedEnvironments: false } : null;
 }

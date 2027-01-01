@@ -22,6 +22,7 @@ import {
   collectMatchedSandboxEnvironmentIds,
   findCatalogEnvironmentForSandboxConnection,
   findSandboxEntryForEnvironment,
+  inheritedSandboxServerSettingsPatch,
   isSandboxCatalogEntry,
   isSandboxDeletedErrorMessage,
   matchSandboxConnectedEnvironment,
@@ -960,6 +961,62 @@ async function ensureRelayCatalogConnection(input: {
 
 const inFlightSandboxWakes = new Map<string, Promise<void>>();
 
+function collectNonSandboxConnectedConfigs(excludeEnvironmentId: EnvironmentId) {
+  const entries = appAtomRegistry.get(environmentCatalog.catalogValueAtom).entries;
+  const sandboxEnvironments = savedPreferences().sandboxEnvironments ?? {};
+  const configs: Array<
+    NonNullable<Atom.Type<ReturnType<typeof serverEnvironment.configValueAtom>>>
+  > = [];
+  for (const [envId, entry] of entries) {
+    if (envId === excludeEnvironmentId) continue;
+    if (isSandboxCatalogEntry(entry) || envId in sandboxEnvironments) continue;
+    const presentation = appAtomRegistry.get(environmentPresentations.presentationAtom(envId));
+    if (presentation?.connection.phase !== "connected") continue;
+    const config = appAtomRegistry.get(serverEnvironment.configValueAtom(envId));
+    if (config !== null) configs.push(config);
+  }
+  return configs;
+}
+
+async function syncInheritedSandboxSettings(input: {
+  readonly sourceEnvironmentId?: EnvironmentId | null | undefined;
+  readonly sandboxEnvironmentId: EnvironmentId;
+  readonly signal?: AbortSignal | undefined;
+}): Promise<void> {
+  const { sourceEnvironmentId, sandboxEnvironmentId, signal } = input;
+  if (sourceEnvironmentId === sandboxEnvironmentId) return;
+  const sandboxConfig = appAtomRegistry.get(
+    serverEnvironment.configValueAtom(sandboxEnvironmentId),
+  );
+  const sourceConfig =
+    sourceEnvironmentId && !isControlPlaneSandboxHost(sourceEnvironmentId)
+      ? appAtomRegistry.get(serverEnvironment.configValueAtom(sourceEnvironmentId))
+      : null;
+  const patch = inheritedSandboxServerSettingsPatch({
+    source: sourceConfig,
+    ...(sourceConfig === null
+      ? { fallbackSources: collectNonSandboxConnectedConfigs(sandboxEnvironmentId) }
+      : {}),
+    sandbox: sandboxConfig,
+  });
+  if (!patch) return;
+  if (!appAtomRegistry.get(serverEnvironment.updateSettings.permissionAtom(sandboxEnvironmentId))) {
+    return;
+  }
+  const result = await raceWithAbort(
+    runAtomCommand(
+      appAtomRegistry,
+      serverEnvironment.updateSettings,
+      { environmentId: sandboxEnvironmentId, input: { patch } },
+      { label: "sandbox:sync-settings", reportFailure: false, reportDefect: false },
+    ),
+    signal,
+  );
+  if (result._tag === "Failure" && (isAtomCommandInterrupted(result) || signal?.aborted)) {
+    throw new SandboxCancelled({});
+  }
+}
+
 async function runWakeExistingSandboxEnvironment(input: {
   readonly hostEnvironmentId: EnvironmentId;
   readonly sandboxName: string;
@@ -1058,6 +1115,11 @@ async function runWakeExistingSandboxEnvironment(input: {
     );
   }
 
+  await syncInheritedSandboxSettings({
+    sourceEnvironmentId: input.hostEnvironmentId,
+    sandboxEnvironmentId: input.sandboxEnvironmentId,
+  });
+
   if (didRelayWake) {
     void runAtomCommand(appAtomRegistry, relayEnvironmentDiscovery.refresh, undefined, {
       label: "sandbox:relay-discovery-refresh",
@@ -1118,6 +1180,7 @@ export interface PreparedSandboxWorkspace {
 async function connectAndPrepareSandboxEnvironment(input: {
   readonly connection: SandboxConnectionInfo;
   readonly sandboxName: string;
+  readonly sourceEnvironmentId?: EnvironmentId | null | undefined;
   readonly signal?: AbortSignal;
   readonly onStage?: (message: string) => void;
 }): Promise<PreparedSandboxWorkspace> {
@@ -1207,6 +1270,12 @@ async function connectAndPrepareSandboxEnvironment(input: {
       reportDefect: false,
     }).catch(() => undefined);
   }
+
+  await syncInheritedSandboxSettings({
+    sourceEnvironmentId: input.sourceEnvironmentId,
+    sandboxEnvironmentId: connectedEnvironmentId,
+    signal,
+  });
 
   input.onStage?.(
     m(msg`Opening the workspace in ${{ sandbox: sandboxDisplayName(sandboxName) }}…`),
@@ -1355,6 +1424,7 @@ export async function openSandbox(input: {
     const prepared = await connectAndPrepareSandboxEnvironment({
       connection: ready.connection,
       sandboxName: ready.sandboxName ?? name ?? m(msg("sandbox")),
+      sourceEnvironmentId: input.hostEnvironmentId,
       signal: operation.signal,
       onStage: operation.stage,
     });
@@ -1411,6 +1481,7 @@ export async function connectAllSandboxes(input: {
         await connectAndPrepareSandboxEnvironment({
           connection: ready.connection,
           sandboxName: sandbox.name,
+          sourceEnvironmentId: input.hostEnvironmentId,
           signal: operation.signal,
         });
         operation.log(m(msg`[${{ sandbox: sandboxDisplayName(sandbox.name) }}] Connected`));

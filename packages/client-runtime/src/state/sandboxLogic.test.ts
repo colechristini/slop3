@@ -22,6 +22,7 @@ import {
   findMatchingSandboxEnvironmentIds,
   findSandboxEntryForEnvironment,
   formatSandboxDisplayLabel,
+  inheritedSandboxServerSettingsPatch,
   isSandboxCatalogEntry,
   isSandboxCreatedByT3,
   isSandboxOwnedByUser,
@@ -754,5 +755,52 @@ describe("sandbox marks", () => {
       visibleTools: ["s3", "docker"],
       overflow: [],
     });
+  });
+});
+
+describe("inheritedSandboxServerSettingsPatch", () => {
+  const on = { settings: { enableAgentLinkedEnvironments: true } };
+  const off = { settings: { enableAgentLinkedEnvironments: false } };
+
+  it("propagates disabled agent linked environments to sandboxes with the default enabled", () => {
+    expect(inheritedSandboxServerSettingsPatch({ source: off, sandbox: on })).toEqual({
+      enableAgentLinkedEnvironments: false,
+    });
+  });
+
+  it("skips when already disabled, managed off, or enabled on source", () => {
+    expect(inheritedSandboxServerSettingsPatch({ source: off, sandbox: off })).toBeNull();
+    expect(
+      inheritedSandboxServerSettingsPatch({
+        source: off,
+        sandbox: {
+          ...on,
+          managedPolicy: {
+            organization: "Acme",
+            lockedSettings: [],
+            limits: { linkedEnvironments: false },
+          },
+        },
+      }),
+    ).toBeNull();
+    expect(inheritedSandboxServerSettingsPatch({ source: on, sandbox: off })).toBeNull();
+    expect(inheritedSandboxServerSettingsPatch({ source: on, sandbox: on })).toBeNull();
+  });
+
+  it("falls back to connected non-sandbox sources when the direct host has no server config", () => {
+    expect(
+      inheritedSandboxServerSettingsPatch({
+        source: null,
+        fallbackSources: [on, off],
+        sandbox: on,
+      }),
+    ).toEqual({ enableAgentLinkedEnvironments: false });
+    expect(
+      inheritedSandboxServerSettingsPatch({
+        source: null,
+        fallbackSources: [on],
+        sandbox: on,
+      }),
+    ).toBeNull();
   });
 });

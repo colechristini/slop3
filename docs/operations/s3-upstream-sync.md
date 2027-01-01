@@ -124,7 +124,7 @@ The sandbox has 4 CPUs and 16 GiB. A whole-workspace `vp run -r test` gets tasks
 A failure the merge caused is yours to fix, in the merge commit or a commit after it. Two kinds are not yours, and neither holds up a release:
 
 - **Already broken.** It also fails on `origin/main` before the merge: confirm it there, list it in the report, and go on. Do not spend the run on it.
-- **The sandbox's.** It has no libsecret, and `t3` is installed in `/usr/local/bin` (`DesktopCliCommand`'s WSL-only test finds it there). A test that fails for such a reason, shown by its own output, is listed with the reason. This covers a test upstream just added, which cannot be compared with `origin/main`.
+- **The sandbox's.** It has no libsecret, and `t3` is installed in `/usr/local/bin` (`DesktopCliCommand`'s WSL-only test finds it there). Its disk is an overlay, on which the worktree tests of `GitVcsDriverCore.test.ts` fail with "is on another filesystem". A test that fails for such a reason, shown by its own output, is listed with the reason. This covers a test upstream just added, which cannot be compared with `origin/main`.
 
 `main` passes all the others, so anything else that fails is most likely the merge's.
 

@@ -278,7 +278,7 @@ function useThreadActionExecutor(
       }
       if (
         initialWake?.status === "not-wakeable" &&
-        !environmentConfigLoaded(thread.environmentId)
+        !environmentSupportsTriage(thread.environmentId)
       ) {
         Dialog.alert(
           actionFailureTitle(m, action),
@@ -1301,7 +1301,7 @@ export function useThreadListActions(): {
           failures.push(wake.message);
           return;
         }
-        if (wake.status === "not-wakeable" && !environmentConfigLoaded(thread.environmentId)) {
+        if (wake.status === "not-wakeable" && !environmentSupportsTriage(thread.environmentId)) {
           failures.push(
             m(
               msg(

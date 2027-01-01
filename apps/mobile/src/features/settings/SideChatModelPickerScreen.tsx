@@ -83,12 +83,9 @@ export function SideChatModelPickerRouteScreen() {
       );
       return;
     }
-    const writes = planMobileScopedSettingsPatch(targets, projectSelected, {
-      sideChatModelSelection: next,
-    });
-    if (writes.length > 0) {
-      void writeSettings(targets, writes);
-    }
+    void writeSettings(targets, (latest) =>
+      planMobileScopedSettingsPatch(latest, projectSelected, { sideChatModelSelection: next }),
+    );
   };
 
   return (

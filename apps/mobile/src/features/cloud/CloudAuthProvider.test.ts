@@ -36,6 +36,12 @@ vi.mock("../../state/sandbox", () => ({
   setS3ConnectAccountEmail: vi.fn(),
   syncControlPlaneS3ConnectAccount: vi.fn(async () => {}),
 }));
+vi.mock("expo-secure-store", () => ({
+  getItem: vi.fn(() => null),
+  setItem: vi.fn(),
+  deleteItemAsync: vi.fn(async () => undefined),
+}));
+
 vi.mock("./cloud-drafts", () => ({ removeCloudEnvironments: {} }));
 vi.mock("./connectOnboarding", () => ({
   clearConnectOnboardingRequest: vi.fn(),

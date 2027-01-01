@@ -49,7 +49,7 @@ export function ProjectSandboxProfileSection(props: {
   );
 
   const save = (patch: ServerSettingsPatch) =>
-    write(targets, planMobileScopedSettingsPatch(targets, true, patch));
+    write(targets, (latest) => planMobileScopedSettingsPatch(latest, true, patch));
 
   if (!settings || (!status.data?.available && savedProfile === null)) return null;
 

@@ -537,28 +537,28 @@ export const layerHealthApi = HttpApiBuilder.group(
   }),
 );
 
+/** The revoked link's tunnel, or false when that link is gone. */
 const revokeEnvironmentLinkRecord = Effect.fn("relay.api.client.revokeEnvironmentLinkRecord")(
   function* (input: {
     readonly userId: string;
     readonly environmentId: string;
     readonly environmentPublicKey: string;
+    readonly linkedAt: string;
   }) {
     const transactions = yield* RelayDb.RelayTransactions;
     const links = yield* EnvironmentLinks.EnvironmentLinks;
     const credentials = yield* EnvironmentCredentials.EnvironmentCredentials;
+    const managedEndpointProvider = yield* ManagedEndpointProvider.ManagedEndpointProvider;
     return yield* transactions.withTransaction(
       Effect.gen(function* () {
-        const revoked = yield* links.revokeForUser({
-          userId: input.userId,
+        if (!(yield* links.revokeForUser(input))) return false;
+        yield* credentials.revokeForEnvironmentPublicKey({
           environmentId: input.environmentId,
+          environmentPublicKey: input.environmentPublicKey,
         });
-        if (revoked) {
-          yield* credentials.revokeForEnvironmentPublicKey({
-            environmentId: input.environmentId,
-            environmentPublicKey: input.environmentPublicKey,
-          });
-        }
-        return revoked;
+        // With the revocation, because a restarting host can renew the link with a new tunnel up
+        // to then. After it, a renewal removes its own.
+        return { tunnel: yield* managedEndpointProvider.prepareDeprovision(input) };
       }),
     );
   },
@@ -569,25 +569,22 @@ export const unlinkEnvironmentRecord = Effect.fn("relay.api.client.unlinkEnviron
     readonly userId: string;
     readonly environmentId: string;
     readonly managedEndpointNamespace?: string | undefined;
+    /** The link the user saw. One made since then stays. */
+    readonly linkedAt?: string | undefined;
   }) {
     const links = yield* EnvironmentLinks.EnvironmentLinks;
     const managedEndpointProvider = yield* ManagedEndpointProvider.ManagedEndpointProvider;
-    const deprovisionTarget = yield* managedEndpointProvider.prepareDeprovision({
-      userId: input.userId,
-      environmentId: input.environmentId,
-    });
-    const link = yield* links.getForUser({
-      userId: input.userId,
-      environmentId: input.environmentId,
-    });
-    const unlinked =
-      link === null
-        ? false
-        : yield* revokeEnvironmentLinkRecord({
-            userId: input.userId,
-            environmentId: link.environmentId,
-            environmentPublicKey: link.environmentPublicKey,
-          });
+    const key = { userId: input.userId, environmentId: input.environmentId };
+    let deprovisionTarget = yield* managedEndpointProvider.prepareDeprovision(key);
+    const link = yield* links.getForUser(key);
+    // Also with no link: one being made right now already has its tunnel.
+    if (input.linkedAt !== undefined && link?.linkedAt !== input.linkedAt) return false;
+    if (link !== null) {
+      const revoked = yield* revokeEnvironmentLinkRecord({ ...link, userId: input.userId });
+      // Unlinked or linked again since it was read, by a request that owns its tunnel now.
+      if (revoked === false) return false;
+      deprovisionTarget = revoked.tunnel;
+    }
     // Cleared before teardown, which can fail: a later link under another key shares this inbox.
     const endpointKey =
       deprovisionTarget && input.managedEndpointNamespace
@@ -608,18 +605,18 @@ export const unlinkEnvironmentRecord = Effect.fn("relay.api.client.unlinkEnviron
       );
     }
     // Deprovision after revocation commits; retry even if already revoked to finish failed Cloudflare cleanup.
-    // Forced: the revoked host keeps its connector up, and Cloudflare refuses to delete a connected
-    // tunnel. A relink committed before this claim makes it stale; a later commit fails instead.
+    // Forced: an online host keeps its connector up, and Cloudflare refuses to delete its tunnel.
+    // A relink committed before this claim makes it stale; a later commit fails instead.
     const deprovisioned = yield* managedEndpointProvider.deprovision({
-      userId: input.userId,
-      environmentId: input.environmentId,
+      ...key,
       target: deprovisionTarget,
       forceDisconnect: true,
     });
-    if (!deprovisioned) {
-      const key = { userId: input.userId, environmentId: input.environmentId };
+    const tunnelId = deprovisionTarget?.tunnelId;
+    if (!deprovisioned && tunnelId) {
       const retryTarget = yield* managedEndpointProvider.prepareDeprovision(key);
-      if (retryTarget !== null && (yield* links.getForUser(key)) === null) {
+      // A new tunnel belongs to a link being made right now, which is not saved yet.
+      if (retryTarget?.tunnelId === tunnelId && (yield* links.getForUser(key)) === null) {
         yield* managedEndpointProvider.deprovision({
           ...key,
           target: retryTarget,
@@ -627,7 +624,7 @@ export const unlinkEnvironmentRecord = Effect.fn("relay.api.client.unlinkEnviron
         });
       }
     }
-    return unlinked;
+    return link !== null;
   },
 );
 
@@ -863,13 +860,13 @@ export const layerMobileApi = HttpApiBuilder.group(
       )
       .handle(
         "getAgentActivitySnapshot",
-        Effect.fn("relay.api.mobile.getAgentActivitySnapshot")(function* () {
+        Effect.fn("relay.api.mobile.getAgentActivitySnapshot")(function* ({ query }) {
           const { userId, token } = yield* RelayClientPrincipal;
           const proofKeyThumbprint = yield* requireDpopPrincipalScope("mobile:registration");
           yield* requireDpopThumbprint(proofKeyThumbprint, {
             expectedAccessToken: token,
           }).pipe(Effect.provideService(DpopProofs.DpopProofReplay, dpopProofs));
-          return yield* registrations.getAgentActivitySnapshot({ userId });
+          return yield* registrations.getAgentActivitySnapshot({ userId, ...query });
         }, mapRelayCommonApiErrors("invalid_dpop")),
       )
       .handle(
@@ -1254,12 +1251,13 @@ export const layerClientApi = HttpApiBuilder.group(
       .handle(
         "unlinkEnvironment",
         Effect.fn("relay.api.client.unlinkEnvironment")(function* (args) {
-          const { params } = args;
+          const { params, query } = args;
           const { userId } = yield* RelayClientPrincipal;
           const unlinked = yield* unlinkEnvironmentRecord({
             userId,
             environmentId: params.environmentId,
             managedEndpointNamespace: config.managedEndpointNamespace,
+            linkedAt: query.linkedAt,
           }).pipe(
             Effect.catchTags({
               SqlError: () => relayInternalErrorResponse("internal_error"),

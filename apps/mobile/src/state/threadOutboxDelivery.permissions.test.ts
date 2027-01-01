@@ -753,13 +753,14 @@ describe("sleeping sandbox wake on outbox delivery", () => {
       delivery.dispose();
       state.delivery = null;
     });
+    // Set while the delivery holds the atom: an atom nobody reads goes back to its first value.
+    appAtomRegistry.set(environments, disconnected);
+    state.cleanups.push(() => appAtomRegistry.set(environments, connected));
     return delivery;
   }
 
   beforeEach(() => {
     appAtomRegistry.set(threadComposerErrorsAtom, {});
-    appAtomRegistry.set(environments, disconnected);
-    state.cleanups.push(() => appAtomRegistry.set(environments, connected));
   });
 
   it("wakes a disconnected environment once and delivers after it connects", async () => {

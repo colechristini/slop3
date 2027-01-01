@@ -2834,6 +2834,7 @@ describe("parseAgentSessionTranscript", () => {
       providerSessionId: "33b1f8e2-b575-4bc0-a187-d530da24b652",
       title: "Automated Paper Pipeline",
       model: null,
+      contextTokens: null,
       createdAt: "2026-12-05T01:24:11.000Z",
       updatedAt: "2026-12-05T01:50:00.000Z",
       omittedMessageCount: 0,

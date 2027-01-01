@@ -32,6 +32,7 @@ import {
 } from "@t3tools/client-runtime/state/project-grouping";
 import {
   findCatalogEnvironmentForSandboxConnection,
+  inheritedSandboxServerSettingsPatch,
   matchSandboxConnectedEnvironment,
   sandboxProfileMemoryKey,
 } from "@t3tools/client-runtime/state/sandbox-logic";
@@ -2213,6 +2214,60 @@ async function ensureRelayCatalogConnection(input: {
   }
 }
 
+function collectNonSandboxConnectedConfigs(excludeEnvironmentId: EnvironmentId) {
+  const presentations = appAtomRegistry.get(environmentPresentations.presentationsAtom);
+  const persistedSandboxNames = appAtomRegistry.get(persistedSandboxNamesAtom);
+  const configs: Array<
+    NonNullable<Atom.Type<ReturnType<typeof serverEnvironment.configValueAtom>>>
+  > = [];
+  for (const [envId, presentation] of presentations) {
+    if (envId === excludeEnvironmentId) continue;
+    if (presentation.connection.phase !== "connected") continue;
+    if (persistedSandboxNames.has(envId) || isSandboxCatalogEntry(presentation.entry)) continue;
+    const config = appAtomRegistry.get(serverEnvironment.configValueAtom(envId));
+    if (config !== null) configs.push(config);
+  }
+  return configs;
+}
+
+async function syncInheritedSandboxSettings(input: {
+  readonly sourceEnvironmentId?: EnvironmentId | null | undefined;
+  readonly sandboxEnvironmentId: EnvironmentId;
+  readonly signal?: AbortSignal | undefined;
+}): Promise<void> {
+  const { sourceEnvironmentId, sandboxEnvironmentId, signal } = input;
+  if (sourceEnvironmentId === sandboxEnvironmentId) return;
+  const sandboxConfig = appAtomRegistry.get(
+    serverEnvironment.configValueAtom(sandboxEnvironmentId),
+  );
+  const sourceConfig = sourceEnvironmentId
+    ? appAtomRegistry.get(serverEnvironment.configValueAtom(sourceEnvironmentId))
+    : null;
+  const patch = inheritedSandboxServerSettingsPatch({
+    source: sourceConfig,
+    ...(sourceConfig === null
+      ? { fallbackSources: collectNonSandboxConnectedConfigs(sandboxEnvironmentId) }
+      : {}),
+    sandbox: sandboxConfig,
+  });
+  if (!patch) return;
+  if (!appAtomRegistry.get(serverEnvironment.updateSettings.permissionAtom(sandboxEnvironmentId))) {
+    return;
+  }
+  const result = await raceWithAbort(
+    runAtomCommand(
+      appAtomRegistry,
+      serverEnvironment.updateSettings,
+      { environmentId: sandboxEnvironmentId, input: { patch } },
+      { label: "sandbox:sync-settings", reportFailure: false, reportDefect: false },
+    ),
+    signal,
+  );
+  if (result._tag === "Failure" && (isAtomCommandInterrupted(result) || signal?.aborted)) {
+    throw new SandboxCancelledError({});
+  }
+}
+
 async function runWakeExistingSandboxEnvironment(input: {
   readonly hostEnvironmentId: EnvironmentId;
   readonly sandboxName: string;
@@ -2435,6 +2490,11 @@ async function runWakeExistingSandboxEnvironment(input: {
     }
 
     recordSandboxEnvironmentId(sandboxEnvironmentId, sandboxName);
+    await syncInheritedSandboxSettings({
+      sourceEnvironmentId: hostEnvironmentId,
+      sandboxEnvironmentId,
+      signal,
+    });
     if (didRelayWake) {
       void runAtomCommand(appAtomRegistry, relayEnvironmentDiscovery.refresh, undefined, {
         label: "sandbox:wake:relay-discovery-refresh",
@@ -2658,14 +2718,21 @@ export async function tryReuseConnectedSandboxWorkspace(input: {
 
   if (!matchedProject) return null;
 
-  await raceWithAbort(
-    linkSandboxProjectToSourceProject({
-      sourceProject: input.sourceProject,
-      environmentId,
-      workspaceRoot: matchedProject.workspaceRoot,
+  await Promise.all([
+    raceWithAbort(
+      linkSandboxProjectToSourceProject({
+        sourceProject: input.sourceProject,
+        environmentId,
+        workspaceRoot: matchedProject.workspaceRoot,
+      }),
+      input.signal,
+    ),
+    syncInheritedSandboxSettings({
+      sourceEnvironmentId: input.sourceEnvironmentId,
+      sandboxEnvironmentId: environmentId,
+      signal: input.signal,
     }),
-    input.signal,
-  );
+  ]);
 
   return {
     environmentId,
@@ -2795,6 +2862,13 @@ export async function connectAndPrepareSandboxEnvironment(
       reportDefect: false,
     }).catch(() => undefined);
   }
+
+  throwIfAborted(signal);
+  await syncInheritedSandboxSettings({
+    sourceEnvironmentId: input.sourceEnvironmentId,
+    sandboxEnvironmentId: environmentId,
+    signal,
+  });
 
   throwIfAborted(signal);
   onStage?.(

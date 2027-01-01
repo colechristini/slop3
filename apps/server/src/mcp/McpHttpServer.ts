@@ -130,8 +130,7 @@ import * as WorktreeHandlers from "./toolkits/worktree/handlers.ts";
 import { WorktreeToolkit } from "./toolkits/worktree/tools.ts";
 import * as WorktreeMcpService from "./WorktreeMcpService.ts";
 import * as PullRequestsHandlers from "./toolkits/pullRequests/handlers.ts";
-import * as ToolSearchHandlers from "./toolkits/toolSearch/handlers.ts";
-import { ToolSearchToolkit } from "./toolkits/toolSearch/tools.ts";
+import { ToolSearchInput, toolSearchMcpTool } from "./toolkits/toolSearch/tools.ts";
 import { PullRequestsToolkit } from "./toolkits/pullRequests/tools.ts";
 import * as IssuesHandlers from "./toolkits/issues/handlers.ts";
 import { IssuesToolkit } from "./toolkits/issues/tools.ts";
@@ -2215,9 +2214,69 @@ const layerDeferredListing = McpServer.visibility(
   { global: true },
 );
 
+const decodeToolSearchInput = Schema.decodeUnknownEffect(ToolSearchInput);
+
+/**
+ * Serves `tool_search` as a per-request tool source so its description omits
+ * `environment links` whenever linked environments are disabled for the caller.
+ */
+const registerToolSearch = Effect.fn("McpHttpServer.registerToolSearch")(function* () {
+  const server = yield* McpServer.McpServer;
+  const exposure = yield* McpToolExposure.McpToolExposure;
+  yield* server.addToolSource({
+    owns: (name) => name === McpToolExposure.TOOL_SEARCH,
+    list: Effect.gen(function* () {
+      const scope = Option.getOrUndefined(
+        yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext),
+      );
+      if (scope !== undefined && scope.thread === undefined) return [];
+      return [toolSearchMcpTool({ linkedEnvironments: scope?.linkedEnvironments !== false })];
+    }),
+    call: (_name, payload) =>
+      Effect.useSpan(
+        `mcp.tool.${McpToolExposure.TOOL_SEARCH}`,
+        {
+          attributes: {
+            "rpc.system": "mcp",
+            "rpc.method": "tools/call",
+            "mcp.tool.name": McpToolExposure.TOOL_SEARCH,
+          },
+        },
+        () =>
+          Effect.gen(function* () {
+            const scope = Option.getOrUndefined(
+              yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext),
+            );
+            if (scope?.thread === undefined) {
+              return yield* new McpSchema.InvalidParams({
+                message: "tool_search requires an active S3 thread session.",
+              });
+            }
+            const input = yield* decodeToolSearchInput(
+              withoutUndeclaredToolSummary(payload, { properties: { query: {} } }),
+            ).pipe(
+              Effect.mapError(
+                (error) =>
+                  new McpSchema.InvalidParams({
+                    message: error.message,
+                  }),
+              ),
+            );
+            const result = yield* exposure.search(scope.thread.providerSessionId, input.query, {
+              mode: scope.toolExposure,
+            });
+            return new McpSchema.CallToolResult({
+              content: [{ type: "text", text: encodeJsonText(result) }],
+              structuredContent: result,
+            });
+          }),
+      ),
+  });
+});
+
 /** Outside layerTools: the clients its budget measures never list `tool_search` or `tool_call`. */
 export const layerToolSearch = Layer.mergeAll(
-  servedToolkitRegistration(ToolSearchToolkit, ToolSearchHandlers.layer),
+  Layer.effectDiscard(registerToolSearch()),
   Layer.effectDiscard(registerToolCall()),
   layerDeferredListing,
 ).pipe(Layer.provide(layerToolExposure));

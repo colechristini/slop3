@@ -13,6 +13,7 @@ import { createSandboxEnvironmentAtoms } from "@t3tools/client-runtime/state/san
 import {
   canWakeDisconnectedSandbox,
   extractSandboxNameFromCatalogEntry,
+  inheritedSandboxServerSettingsPatch,
   isSandboxCatalogEntry,
   resolveSandboxSleepState,
   type SandboxSleepState,
@@ -255,6 +256,28 @@ export const disconnectedSandboxAtom = Atom.family((environmentId: EnvironmentId
 
 type DisconnectedSandboxTarget = NonNullable<Atom.Type<ReturnType<typeof disconnectedSandboxAtom>>>;
 
+async function syncInheritedSandboxSettings(input: {
+  readonly sourceEnvironmentId: EnvironmentId;
+  readonly sandboxEnvironmentId: EnvironmentId;
+}): Promise<void> {
+  const { sourceEnvironmentId, sandboxEnvironmentId } = input;
+  if (sourceEnvironmentId === sandboxEnvironmentId) return;
+  const patch = inheritedSandboxServerSettingsPatch({
+    source: appAtomRegistry.get(serverEnvironment.configValueAtom(sourceEnvironmentId)),
+    sandbox: appAtomRegistry.get(serverEnvironment.configValueAtom(sandboxEnvironmentId)),
+  });
+  if (!patch) return;
+  if (!appAtomRegistry.get(serverEnvironment.updateSettings.permissionAtom(sandboxEnvironmentId))) {
+    return;
+  }
+  await runAtomCommand(
+    appAtomRegistry,
+    serverEnvironment.updateSettings,
+    { environmentId: sandboxEnvironmentId, input: { patch } },
+    { label: "nitro:sandbox:sync-settings", reportFailure: false, reportDefect: false },
+  );
+}
+
 function wakeSandboxTarget(
   environmentId: EnvironmentId,
   target: DisconnectedSandboxTarget,
@@ -322,6 +345,10 @@ function wakeSandboxTarget(
         if (registered._tag !== "Success") throw squashAtomCommandFailure(registered);
       }
       await waitForSandboxEnvironmentReady(environmentId, event.sandboxName ?? name);
+      await syncInheritedSandboxSettings({
+        sourceEnvironmentId: hostId,
+        sandboxEnvironmentId: environmentId,
+      });
     } finally {
       if (entry && inFlightWakes.get(environmentId) === entry) {
         inFlightWakes.delete(environmentId);

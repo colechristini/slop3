@@ -173,7 +173,9 @@ it("reuses cached Tailwind CSS on non-utility edits in bundled dev and invalidat
       },
     };
     const runTransform = (code: string) =>
-      transform!.call(ctx as never, code, cssPath) as Promise<{ readonly code: string }>;
+      transform!.call(ctx as never, code, cssPath, {} as never) as Promise<{
+        readonly code: string;
+      }>;
 
     // Construct dynamically so Tailwind scanning this test file does not seed apps/web CSS.
     const novelUtility = ["bg", "fuchsia", "950"].join("-");

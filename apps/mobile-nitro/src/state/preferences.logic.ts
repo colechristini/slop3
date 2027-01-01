@@ -350,6 +350,8 @@ const Preferences = Schema.Struct({
   sandboxNameScript: SandboxNameScript,
   /** Days a saved sandbox connection may go unused before it is removed; null keeps them. */
   sandboxConnectionRetentionDays: SandboxConnectionRetentionDays,
+  /** Optional sbxctl control plane URL for direct sandbox management without a host online. */
+  sandboxControlPlaneUrl: Schema.String,
 });
 export type Preferences = typeof Preferences.Type;
 
@@ -420,6 +422,7 @@ export const DEFAULT_PREFERENCES: Preferences = {
   usagePagePreferences: DEFAULT_USAGE_PAGE_PREFERENCES,
   sandboxNameScript: "latin",
   sandboxConnectionRetentionDays: DEFAULT_SANDBOX_CONNECTION_RETENTION_DAYS,
+  sandboxControlPlaneUrl: "",
 };
 
 const decodeJson = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
@@ -720,6 +723,10 @@ export function decodePreferences(raw: string | undefined): Preferences {
       SandboxConnectionRetentionDays,
       record.sandboxConnectionRetentionDays,
       DEFAULT_PREFERENCES.sandboxConnectionRetentionDays,
+    ),
+    sandboxControlPlaneUrl: stringOr(
+      record.sandboxControlPlaneUrl,
+      DEFAULT_PREFERENCES.sandboxControlPlaneUrl,
     ),
   };
 }

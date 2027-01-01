@@ -94,6 +94,7 @@ vi.mock("@t3tools/client-runtime/state/sandbox", async (importOriginal) => {
       team: () => mocks.hostStatusAtom,
       sleep: hostCommand(mocks.hostSleep),
       remove: hostCommand(mocks.hostRemove),
+      runPluginAction: hostCommand(vi.fn()),
       setProfileSetting: hostCommand(vi.fn()),
       createProfile: hostCommand(vi.fn()),
       removeProfile: hostCommand(vi.fn()),
@@ -112,6 +113,51 @@ vi.mock("../connection/catalog", async () => {
   return {
     environmentCatalog: {
       catalogValueAtom: mocks.catalogAtom,
+      setSandboxMetadata: {
+        label: "set-sandbox-metadata",
+        run: (
+          _registry: unknown,
+          input: { readonly environmentId: EnvironmentId; readonly sandbox: unknown },
+        ) =>
+          E.sync(() => {
+            const current = mocks.catalogEntries.get(input.environmentId) as
+              | Record<string, unknown>
+              | undefined;
+            if (!current) return;
+            const { sandbox: _prev, ...rest } = current;
+            mocks.catalogEntries.set(
+              input.environmentId,
+              input.sandbox === null ? rest : { ...rest, sandbox: input.sandbox },
+            );
+            registry().set(mocks.catalogAtom, { entries: new Map(mocks.catalogEntries) });
+          }),
+      },
+      register: {
+        label: "register",
+        run: (_registry: unknown, input: unknown) =>
+          E.sync(() => {
+            const isWrapped =
+              typeof input === "object" && input !== null && "registration" in input;
+            const reg = isWrapped
+              ? (
+                  input as {
+                    registration: { target: { environmentId: EnvironmentId; label: string } };
+                    sandbox?: unknown;
+                  }
+                ).registration
+              : (input as { target: { environmentId: EnvironmentId; label: string } });
+            const sandbox = isWrapped ? (input as { sandbox?: unknown }).sandbox : undefined;
+            const entry = {
+              enabled: true,
+              profile: Option.none(),
+              alternateRoutes: [],
+              target: reg.target,
+              ...(sandbox === undefined ? {} : { sandbox }),
+            };
+            mocks.catalogEntries.set(reg.target.environmentId, entry);
+            registry().set(mocks.catalogAtom, { entries: new Map(mocks.catalogEntries) });
+          }),
+      },
       setEnabled: {
         label: "enable",
         run: (_registry: unknown, input: { environmentId: EnvironmentId; enabled: boolean }) =>
@@ -393,14 +439,15 @@ describe("sandboxes in direct mode", () => {
         profile: Option.none(),
         alternateRoutes: [],
         target: { _tag: "RelayConnectionTarget", environmentId: id, label: "Custom Label" },
+        sandbox: {
+          sandboxName: "quiet-otter",
+          lifecycle: "awake" as const,
+        },
       };
       mocks.catalogEntries.set(id, entry);
       mocks.presentations.set(id, { entry, connection: { phase, awaitingApproval } });
       registry().set(mocks.catalogAtom, { entries: new Map(mocks.catalogEntries) });
-      registry().set(
-        mocks.preferencesAtom,
-        R.success({ ...mocks.preferences, sandboxEnvironments: { [id]: "quiet-otter" } }),
-      );
+      registry().set(mocks.preferencesAtom, R.success(mocks.preferences));
       await vi.waitFor(() => expect(registry().get(controlPlaneSignedInAtom)).toBe(true));
       const sandbox = registry().get(threadSandboxAtom(id));
       expect(sandbox).toMatchObject({
@@ -520,6 +567,7 @@ describe("sandboxes in direct mode", () => {
     const envWithArchived = EnvironmentId.make("sbx-archived-only");
     const envEmpty = EnvironmentId.make("sbx-empty");
     const makeEntry = (environmentId: EnvironmentId, name: string) => ({
+      enabled: true,
       profile: Option.none(),
       alternateRoutes: [],
       target: {
@@ -527,16 +575,16 @@ describe("sandboxes in direct mode", () => {
         environmentId,
         label: `sbx ${name}`,
       },
+      sandbox: {
+        sandboxName: name,
+        lifecycle: "awake" as const,
+      },
     });
     const { AsyncResult: R } = await import("effect/reactivity");
     mocks.catalogEntries.set(envWithArchived, makeEntry(envWithArchived, "archived-box"));
     mocks.catalogEntries.set(envEmpty, makeEntry(envEmpty, "empty-box"));
     mocks.preferences = {
       sandboxControlPlaneUrl: "https://sbx.example.com/",
-      sandboxEnvironments: {
-        [envWithArchived]: "archived-box",
-        [envEmpty]: "empty-box",
-      },
     };
     registry().set(mocks.preferencesAtom, R.success(mocks.preferences));
     registry().set(mocks.catalogAtom, { entries: new Map(mocks.catalogEntries) });
@@ -553,13 +601,16 @@ describe("sandboxes in direct mode", () => {
     expect(mocks.removedEnvironments).toEqual([]);
     expect(isDeletedSandboxEnvironment(envWithArchived)).toBe(true);
     expect(registry().get(threadSandboxAtom(envWithArchived))).toBeNull();
-    expect(mocks.preferences.deletedSandboxEnvironmentIds).toEqual([envWithArchived]);
+    expect(
+      (mocks.catalogEntries.get(envWithArchived) as { sandbox?: { lifecycle?: string } })?.sandbox
+        ?.lifecycle,
+    ).toBe("deleted");
 
     mocks.shellSnapshots.set(envEmpty, { threads: [], archivedThreads: [] });
     await forgetRemovedSandbox({ name: "empty-box", sshHost: null, s3EnvironmentId: envEmpty });
     expect(mocks.removedEnvironments).toEqual([envEmpty]);
     expect(isDeletedSandboxEnvironment(envEmpty)).toBe(false);
-    expect(mocks.preferences.sandboxEnvironments).toEqual({ [envWithArchived]: "archived-box" });
+    expect(mocks.catalogEntries.has(envEmpty)).toBe(false);
   });
 
   it("drops deleted sandboxes that never loaded a shell, and keeps ones holding threads", async () => {
@@ -570,6 +621,11 @@ describe("sandboxes in direct mode", () => {
       alternateRoutes: [],
       enabled: true,
       target: { _tag: "RelayConnectionTarget", environmentId, label: `sbx ${name}` },
+      sandbox: {
+        authority: { kind: "control-plane", url: "https://sbx.example.com" },
+        sandboxName: name,
+        lifecycle: "awake",
+      },
     });
     mocks.catalogEntries.set(neverLoaded, entry(neverLoaded, "gone-box"));
     mocks.catalogEntries.set(withThreads, entry(withThreads, "history-box"));
@@ -587,7 +643,10 @@ describe("sandboxes in direct mode", () => {
     await settle(sandboxStatusAtom(CONTROL_PLANE_SANDBOX_HOST));
     await vi.waitFor(() => {
       expect(mocks.removedEnvironments).toEqual([neverLoaded]);
-      expect(mocks.preferences.deletedSandboxEnvironmentIds).toEqual([withThreads]);
+      expect(
+        (mocks.catalogEntries.get(withThreads) as { sandbox?: { lifecycle?: string } })?.sandbox
+          ?.lifecycle,
+      ).toBe("deleted");
     });
     expect(isDeletedSandboxEnvironment(withThreads)).toBe(true);
   });
@@ -634,7 +693,13 @@ describe("sandboxes in direct mode", () => {
       registry().get(liveSandboxSleepThreadsByEnvironmentIdAtom).get(relayEnv)?.get("t-1")?.status,
     ).toBe("paused");
     await vi.waitFor(() => {
-      expect(mocks.preferences.sandboxEnvironments).toEqual({ [relayEnv]: "api-box" });
+      expect(
+        (
+          mocks.catalogEntries.get(relayEnv) as {
+            sandbox?: { sandboxName?: string; lifecycle?: string };
+          }
+        )?.sandbox,
+      ).toMatchObject({ sandboxName: "api-box", lifecycle: "asleep" });
     });
   });
 

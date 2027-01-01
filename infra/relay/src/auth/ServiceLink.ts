@@ -19,6 +19,8 @@ const ALLOWED = [
   { method: "POST", path: /^\/v1\/client\/environment-link-challenges$/ },
   { method: "POST", path: /^\/v1\/client\/environment-links$/ },
   { method: "DELETE", path: /^\/v1\/client\/environment-links\/[^/]+$/ },
+  // Releases the tunnel immediately on `sbx sleep` while keeping the link record dormant.
+  { method: "DELETE", path: /^\/v1\/client\/environment-links\/[^/]+\/tunnel$/ },
   // Whether one link is still active, so a woken sandbox the relay unlinked pairs again.
   { method: "GET", path: /^\/v1\/client\/environment-links\/[^/]+$/ },
 ] as const;

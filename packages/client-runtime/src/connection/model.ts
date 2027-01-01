@@ -201,6 +201,7 @@ export interface SupervisorConnectionState {
   readonly generation: number;
   readonly lastFailure: ConnectionAttemptError | null;
   readonly retryAt: number | null;
+  readonly dormant?: boolean;
   /** While connected: saved routes whose host refused this device's credential on the way. */
   readonly refusedRouteIds: ReadonlyArray<string>;
   /**

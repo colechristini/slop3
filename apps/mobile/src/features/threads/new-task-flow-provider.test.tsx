@@ -115,9 +115,10 @@ vi.mock("../../state/launch-fresh", () => ({
 }));
 vi.mock("../../state/peerLinks", () => ({ useLinkedEnvironments: () => new Map() }));
 vi.mock("../../state/project-has-threads", () => ({ useProjectHasThreads: () => false }));
-vi.mock("../sandboxes/useSandboxHost", () => ({
-  useSandboxPreferences: () => ({ sandboxEnvironments: {} }),
-}));
+vi.mock("../../state/sandbox", async () => {
+  const { Atom } = await import("effect/reactivity");
+  return { liveSandboxNamesByEnvironmentIdAtom: Atom.make(new Map()) };
+});
 vi.mock("../../state/workspace", () => ({
   useConnectionsReady: () => true,
   useWorkspaceEnvironments: () => [],

@@ -24,6 +24,16 @@
 Shell snapshots omit threads. Archive also emits `thread.removed`. Verify deletion before
 destroying data or worktrees. Send ancestors before children or replace the chain with a snapshot.
 
+- Sandbox lifecycle metadata (`authority`, `sandboxName`, `profile`, `repo`, `workspaceRoot`,
+  `lifecycle`, `sleepThreads`) lives directly on `ConnectionCatalogEntry.sandbox` in
+  `ConnectionCatalogDocument.sandboxBindings` rather than per-app side-tables. A sandbox whose
+  lifecycle is `"asleep"` or `"deleted"` boots the supervisor dormant (`initiallyDormant`,
+  `dormant: true`) so transport retries stay parked at zero cost without clearing cached threads.
+  Pruning separates pausing from removal: asleep sandboxes stay parked past `retentionDays`;
+  deleted sandboxes holding cached threads stay archived until the 90-day archive horizon.
+  [`SandboxRuntime`](../../packages/client-runtime/src/state/sandboxRuntime.ts) reconciles status
+  per `authority`, so one host's `sbx ls` can only mark entries owned by that authority deleted.
+
 Commit applied state, sequence and `eventLogId` together. Restores reuse sequence numbers.
 Prevent cancelled or older scopes from overwriting newer data.
 

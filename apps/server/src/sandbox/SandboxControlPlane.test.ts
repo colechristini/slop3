@@ -96,6 +96,7 @@ describe("SandboxControlPlane", () => {
     assert.strictEqual(result.exit, 0);
     assert.deepStrictEqual(parseUpResult(result.stdout), {
       workdir: "/work/api",
+      environmentId: "env-1",
       s3EnvironmentId: "env-1",
     });
     assert.strictEqual(plane.asked[0]?.url, "https://sbx.example.com/v1/run");

@@ -27,6 +27,8 @@ export interface ManagedEndpointAllocation {
   readonly tunnelReleasedAt: string | null;
   /** Sealed; open it with ManagedEndpointConnectorTokens. */
   readonly connectorToken: string | null;
+  readonly recoveryEnabledAt: string | null;
+  readonly recoveryEnvironmentPublicKey: string | null;
 }
 
 export interface ManagedEndpointTunnelAllocation extends ManagedEndpointAllocation {
@@ -218,6 +220,8 @@ export const allocationSelection = {
   generation: relayManagedEndpointAllocations.generation,
   tunnelReleasedAt: relayManagedEndpointAllocations.tunnelReleasedAt,
   connectorToken: relayManagedEndpointAllocations.connectorToken,
+  recoveryEnabledAt: relayManagedEndpointAllocations.recoveryEnabledAt,
+  recoveryEnvironmentPublicKey: relayManagedEndpointAllocations.recoveryEnvironmentPublicKey,
 };
 
 const whereAllocation = (input: ManagedEndpointAllocationKey) =>
@@ -517,9 +521,6 @@ const make = Effect.gen(function* () {
             db
               .select({
                 ...allocationSelection,
-                recoveryEnabledAt: relayManagedEndpointAllocations.recoveryEnabledAt,
-                recoveryEnvironmentPublicKey:
-                  relayManagedEndpointAllocations.recoveryEnvironmentPublicKey,
                 linkedEnvironmentPublicKey: relayEnvironmentLinks.environmentPublicKey,
               })
               .from(relayManagedEndpointAllocations)
@@ -537,20 +538,13 @@ const make = Effect.gen(function* () {
               .where(inArray(relayManagedEndpointAllocations.tunnelName, batch))
               .pipe(
                 Effect.map((rows) =>
-                  rows.map(
-                    ({
-                      recoveryEnabledAt,
-                      recoveryEnvironmentPublicKey,
-                      linkedEnvironmentPublicKey,
-                      ...allocation
-                    }) => ({
-                      ...allocation,
-                      recoveryEnabled:
-                        recoveryEnabledAt !== null &&
-                        recoveryEnvironmentPublicKey !== null &&
-                        recoveryEnvironmentPublicKey === linkedEnvironmentPublicKey,
-                    }),
-                  ),
+                  rows.map(({ linkedEnvironmentPublicKey, ...allocation }) => ({
+                    ...allocation,
+                    recoveryEnabled:
+                      allocation.recoveryEnabledAt !== null &&
+                      allocation.recoveryEnvironmentPublicKey !== null &&
+                      allocation.recoveryEnvironmentPublicKey === linkedEnvironmentPublicKey,
+                  })),
                 ),
                 Effect.mapError(
                   (cause) =>

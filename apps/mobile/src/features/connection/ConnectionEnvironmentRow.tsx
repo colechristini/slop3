@@ -37,6 +37,14 @@ function connectionStatusLabel(
   if (!environment.isEnabled && environment.connectionState !== "unsupported") {
     return resolve(msg({ context: "environment is switched off" })`Off`);
   }
+  if (environment.connectionState !== "connected") {
+    if (environment.sandboxLifecycle === "deleted") {
+      return resolve(msg("Archived"));
+    }
+    if (environment.sandboxStatus === "sleeping" && environment.connectionError === null) {
+      return resolve(msg("Sleeping"));
+    }
+  }
   return environmentStatusText(
     {
       phase: environment.connectionState,
@@ -136,11 +144,20 @@ export function ConnectionEnvironmentRow(props: {
               pulse={isRetrying}
               size={8}
             />
-            <EnvironmentMachineSymbol
-              kind={resolveEnvironmentMachineKind(serverConfig)}
-              size={14}
-              tintColorClassName="accent-foreground-muted"
-            />
+            {props.environment.sandboxStatus != null ? (
+              <SymbolView
+                name="cube"
+                size={14}
+                tintColorClassName="accent-foreground-muted"
+                type="monochrome"
+              />
+            ) : (
+              <EnvironmentMachineSymbol
+                kind={resolveEnvironmentMachineKind(serverConfig)}
+                size={14}
+                tintColorClassName="accent-foreground-muted"
+              />
+            )}
             <Text
               className="min-w-0 flex-shrink text-base font-t3-bold leading-snug text-foreground"
               numberOfLines={1}

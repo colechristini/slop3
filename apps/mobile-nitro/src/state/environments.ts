@@ -63,6 +63,7 @@ export const isDeletedSandboxEnvironmentAtom = Atom.family((environmentId: Envir
     }
     const presentation = get(environmentPresentations.presentationAtom(environmentId));
     if (presentation?.connection.phase === "connected") return false;
+    if (entry.sandbox?.lifecycle === "deleted") return true;
     if (isSandboxDeletedErrorMessage(presentation?.connection.error)) return true;
     const connectionState = get(environmentCatalog.stateAtom(environmentId));
     return (

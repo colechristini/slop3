@@ -255,6 +255,24 @@ describe("control plane sandboxes", () => {
     ]);
   });
 
+  it("throws the [s3] configuration error when sbx up emits environmentId without s3EnvironmentId", async () => {
+    const plane = controlPlane((asked) =>
+      asked.path === "/v1/run"
+        ? streamed([
+            { out: '{"sandbox":{"workdir":"/work/api","environmentId":"env-no-s3"}}' },
+            { exit: 0 },
+          ])
+        : listing(asked),
+    );
+    await expect(
+      ControlPlaneSandboxes.ensure(
+        CONTROL_PLANE,
+        { mode: "existing", name: "api-fix", profile: "team" },
+        { fetch: plane.fetch, onEvent: () => {}, uuid: () => "unused" },
+      ),
+    ).rejects.toThrow(/\[s3\]/);
+  });
+
   it("wakes an existing sandbox with its own profile", async () => {
     const plane = controlPlane((asked) =>
       asked.path === "/v1/run"

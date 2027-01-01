@@ -50,14 +50,14 @@ function environment(id: string, label: string, phase = "connected"): SandboxHos
 describe("resolveSandboxHost", () => {
   const mac = environment("env-mac", "MacBook");
   const box = environment("env-box", "api-fix");
-  const sandboxEnvironments = { "env-box": "api-fix" };
+  const sandboxEnvironmentIds = new Set<EnvironmentId>([box.environmentId]);
 
   it("asks the control plane directly when one is set, with no environment needed", () => {
     for (const environments of [[], [box, mac]]) {
       const result = resolveSandboxHost({
         environments,
         preferredEnvironmentId: "env-mac",
-        sandboxEnvironments,
+        sandboxEnvironmentIds,
         controlPlaneUrl: "https://sbx.example.com",
       });
       expect(result.host).toEqual({
@@ -75,7 +75,7 @@ describe("resolveSandboxHost", () => {
     const result = resolveSandboxHost({
       environments: [mac],
       preferredEnvironmentId: undefined,
-      sandboxEnvironments,
+      sandboxEnvironmentIds,
       controlPlaneUrl: null,
     });
     expect(result.host).toBe(mac);
@@ -87,7 +87,7 @@ describe("resolveSandboxHost", () => {
       resolveSandboxHost({
         environments: [box, mac],
         preferredEnvironmentId: undefined,
-        sandboxEnvironments,
+        sandboxEnvironmentIds,
       }).host,
     ).toBe(mac);
   });
@@ -97,7 +97,7 @@ describe("resolveSandboxHost", () => {
       resolveSandboxHost({
         environments: [mac, box],
         preferredEnvironmentId: "env-box",
-        sandboxEnvironments,
+        sandboxEnvironmentIds,
       }).host,
     ).toBe(box);
   });
@@ -106,7 +106,7 @@ describe("resolveSandboxHost", () => {
     const result = resolveSandboxHost({
       environments: [environment("env-mac", "MacBook", "offline"), box],
       preferredEnvironmentId: "env-mac",
-      sandboxEnvironments,
+      sandboxEnvironmentIds,
     });
     expect(result.host).toBe(box);
     expect(result.candidates).toEqual([box]);
@@ -118,7 +118,7 @@ describe("resolveSandboxHost", () => {
       resolveSandboxHost({
         environments: [box, mac, other],
         preferredEnvironmentId: "env-other",
-        sandboxEnvironments,
+        sandboxEnvironmentIds,
       }).candidates,
     ).toEqual([other, mac, box]);
   });
@@ -130,7 +130,7 @@ describe("resolveSandboxHost", () => {
       resolveSandboxHost({
         environments: [unknownSandbox, mac],
         preferredEnvironmentId: undefined,
-        sandboxEnvironments: {},
+        sandboxEnvironmentIds: new Set(),
         failed: [unknownSandbox.environmentId],
       }).host,
     ).toBe(mac);
@@ -141,7 +141,7 @@ describe("resolveSandboxHost", () => {
       resolveSandboxHost({
         environments: [mac, box],
         preferredEnvironmentId: undefined,
-        sandboxEnvironments,
+        sandboxEnvironmentIds,
         failed: [mac.environmentId, box.environmentId],
       }).host,
     ).toBe(mac);
@@ -152,7 +152,7 @@ describe("resolveSandboxHost", () => {
       resolveSandboxHost({
         environments: [environment("env-mac", "MacBook", "reconnecting")],
         preferredEnvironmentId: undefined,
-        sandboxEnvironments: {},
+        sandboxEnvironmentIds: new Set(),
       }).host,
     ).toBeNull();
   });

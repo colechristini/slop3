@@ -17,6 +17,7 @@ import {
   settlePromise,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
+import { isSandboxRelayEnvironment } from "@t3tools/client-runtime/state/sandbox-logic";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { resolveEnvironmentMachineKind, type ServerConfig } from "@t3tools/contracts/server";
 import type {
@@ -24,6 +25,7 @@ import type {
   RelayEnvironmentStatusResponse,
 } from "@t3tools/contracts/relay";
 import * as Option from "effect/Option";
+import { BoxIcon } from "lucide-react";
 import { T, useGT, useMessages } from "gt-react";
 import { type ReactNode, useEffect, useEffectEvent, useState } from "react";
 
@@ -86,9 +88,11 @@ export function CloudEnvironmentConnectRows({
   selection,
   onDiscoveryReady,
   only,
+  filter = "all",
 }: {
   /** Show this machine's row alone, for a view that picks one machine at a time. */
   readonly only?: EnvironmentId;
+  readonly filter?: "all" | "machines" | "sandboxes";
   readonly primaryEnvironmentId: EnvironmentId | null;
   readonly savedEnvironments: ReadonlyArray<SavedCloudEnvironmentConnection>;
   readonly showSavedEnvironments?: boolean;
@@ -210,14 +214,23 @@ export function CloudEnvironmentConnectRows({
   };
 
   // Omit machines saved over other routes; onboarding selection must not add a T3 Connect route.
-  const isVisibleEnvironment = (environmentId: EnvironmentId) =>
-    (only === undefined || environmentId === only) &&
-    environmentId !== primaryEnvironmentId &&
-    !desktopLocalIds.has(environmentId) &&
-    (showSavedEnvironments || !savedById.has(environmentId)) &&
-    !(selection && savedWithoutRelay.has(environmentId));
+  const isVisibleEnvironment = (environment: RelayClientEnvironmentRecord) => {
+    const environmentId = environment.environmentId;
+    if (!(
+      (only === undefined || environmentId === only) &&
+      environmentId !== primaryEnvironmentId &&
+      !desktopLocalIds.has(environmentId) &&
+      (showSavedEnvironments || !savedById.has(environmentId)) &&
+      !(selection && savedWithoutRelay.has(environmentId))
+    )) {
+      return false;
+    }
+    if (filter === "all") return true;
+    const isSandbox = isSandboxRelayEnvironment(environment);
+    return filter === "sandboxes" ? isSandbox : !isSandbox;
+  };
   const visibleEnvironments = [...discovered.values()].filter(({ environment }) =>
-    isVisibleEnvironment(environment.environmentId),
+    isVisibleEnvironment(environment),
   );
   // Discovery clears its list on refresh, so poll only until a machine appears.
   const shouldRefreshWhileEmpty =
@@ -299,6 +312,7 @@ export function CloudEnvironmentConnectRows({
   }
 
   return visibleEnvironments.map(({ environment, availability, error, status }) => {
+    const isSandbox = isSandboxRelayEnvironment(environment);
     const savedEnvironment = savedById.get(environment.environmentId);
     const compatibilityError = discoveredCompatibilityError(status);
     const unsupported =
@@ -328,6 +342,7 @@ export function CloudEnvironmentConnectRows({
       savedEnvironment?.serverConfig ??
         (descriptor === undefined ? null : { environment: descriptor }),
     );
+    const isSleepingSandbox = isSandbox && !savedEnvironment && environment.tunnelReleased === true;
     const dotClassName = savedConnection
       ? savedConnection.tone === "connected"
         ? "bg-success"
@@ -336,31 +351,35 @@ export function CloudEnvironmentConnectRows({
           : savedConnection.tone === "error"
             ? "bg-destructive"
             : "bg-muted-foreground/35"
-      : availability === "online"
-        ? "bg-success"
-        : availability === "error"
-          ? "bg-destructive"
-          : availability === "checking"
-            ? "bg-warning"
-            : "bg-muted-foreground/35";
+      : isSleepingSandbox
+        ? "bg-muted-foreground/45"
+        : availability === "online"
+          ? "bg-success"
+          : availability === "error"
+            ? "bg-destructive"
+            : availability === "checking"
+              ? "bg-warning"
+              : "bg-muted-foreground/35";
     const notAdded = savedWithoutRelay.has(environment.environmentId)
       ? gt`Saved without S3 Connect`
       : gt`Not added`;
     const statusText =
       unsupported && !savedEnvironment
         ? `S3 Connect · ${notAdded} · ${gt`Client not supported`}`
-        : offlineReason !== null
-          ? offlineReason
-          : savedConnection
-            ? savedConnection.statusText
-            : availability === "online"
-              ? `S3 Connect · ${notAdded} · ${gt`Relay online`}`
-              : availability === "offline"
-                ? `S3 Connect · ${notAdded} · ${gt`Relay offline`}`
-                : availability === "checking"
-                  ? `S3 Connect · ${notAdded} · ${gt`Checking relay status…`}`
-                  : (errorDisplayMessage(Option.getOrNull(error), m) ??
-                    `S3 Connect · ${notAdded} · ${gt`Relay status unavailable`}`);
+        : isSleepingSandbox
+          ? `S3 Connect · ${notAdded} · ${gt`Sleeping`}`
+          : offlineReason !== null
+            ? offlineReason
+            : savedConnection
+              ? savedConnection.statusText
+              : availability === "online"
+                ? `S3 Connect · ${notAdded} · ${gt`Relay online`}`
+                : availability === "offline"
+                  ? `S3 Connect · ${notAdded} · ${gt`Relay offline`}`
+                  : availability === "checking"
+                    ? `S3 Connect · ${notAdded} · ${gt`Checking relay status…`}`
+                    : (errorDisplayMessage(Option.getOrNull(error), m) ??
+                      `S3 Connect · ${notAdded} · ${gt`Relay status unavailable`}`);
     if (selection) {
       return (
         <label
@@ -379,11 +398,15 @@ export function CloudEnvironmentConnectRows({
               }
             }}
           />
-          <EnvironmentMachineIcon
-            aria-hidden
-            kind={machineKind}
-            className="size-4 shrink-0 text-muted-foreground"
-          />
+          {isSandbox ? (
+            <BoxIcon aria-hidden className="size-4 shrink-0 text-muted-foreground" />
+          ) : (
+            <EnvironmentMachineIcon
+              aria-hidden
+              kind={machineKind}
+              className="size-4 shrink-0 text-muted-foreground"
+            />
+          )}
           <span className="min-w-0 flex-1">
             <span dir="auto" className="block truncate text-sm font-medium">
               {environment.label}
@@ -434,25 +457,31 @@ export function CloudEnvironmentConnectRows({
                 tooltipText={
                   unsupportedDetail !== null
                     ? unsupportedDetail
-                    : offlineReason !== null
-                      ? offlineReason
-                      : savedConnection
-                        ? savedConnection.statusText
-                        : availability === "online"
-                          ? gt`Relay online`
-                          : availability === "offline"
-                            ? gt`Relay offline`
-                            : availability === "checking"
-                              ? gt`Checking relay status`
-                              : (errorDisplayMessage(Option.getOrNull(error), m) ??
-                                gt`Relay status unavailable`)
+                    : isSleepingSandbox
+                      ? gt`Sleeping`
+                      : offlineReason !== null
+                        ? offlineReason
+                        : savedConnection
+                          ? savedConnection.statusText
+                          : availability === "online"
+                            ? gt`Relay online`
+                            : availability === "offline"
+                              ? gt`Relay offline`
+                              : availability === "checking"
+                                ? gt`Checking relay status`
+                                : (errorDisplayMessage(Option.getOrNull(error), m) ??
+                                  gt`Relay status unavailable`)
                 }
               />
-              <EnvironmentMachineIcon
-                aria-hidden
-                kind={machineKind}
-                className="size-4 shrink-0 text-muted-foreground"
-              />
+              {isSandbox ? (
+                <BoxIcon aria-hidden className="size-4 shrink-0 text-muted-foreground" />
+              ) : (
+                <EnvironmentMachineIcon
+                  aria-hidden
+                  kind={machineKind}
+                  className="size-4 shrink-0 text-muted-foreground"
+                />
+              )}
               <p className="truncate text-sm font-medium" dir={textDirection(environment.label)}>
                 {environment.label}
               </p>

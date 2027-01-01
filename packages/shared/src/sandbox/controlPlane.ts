@@ -238,21 +238,28 @@ export async function runControlPlane(
 /** What `sbx up --json` printed about the sandbox. */
 export function parseUpResult(stdout: string): {
   readonly workdir: string | null;
+  readonly environmentId: string | null;
   readonly s3EnvironmentId: string | null;
 } {
   try {
     const document = JSON.parse(stdout.trim()) as {
-      sandbox?: { workdir?: unknown; s3EnvironmentId?: unknown };
+      sandbox?: { workdir?: unknown; environmentId?: unknown; s3EnvironmentId?: unknown };
     };
+    const s3EnvironmentId =
+      typeof document.sandbox?.s3EnvironmentId === "string"
+        ? present(document.sandbox.s3EnvironmentId)
+        : null;
+    const rawEnvironmentId =
+      typeof document.sandbox?.environmentId === "string"
+        ? present(document.sandbox.environmentId)
+        : null;
     return {
       workdir: typeof document.sandbox?.workdir === "string" ? document.sandbox.workdir : null,
-      s3EnvironmentId:
-        typeof document.sandbox?.s3EnvironmentId === "string"
-          ? document.sandbox.s3EnvironmentId
-          : null,
+      environmentId: rawEnvironmentId ?? s3EnvironmentId,
+      s3EnvironmentId,
     };
   } catch {
-    return { workdir: null, s3EnvironmentId: null };
+    return { workdir: null, environmentId: null, s3EnvironmentId: null };
   }
 }
 
@@ -615,6 +622,7 @@ const JsonSandboxEntrySchema = Schema.Struct({
   branch: Schema.optional(Schema.NullOr(Schema.String)),
   kind: Schema.optional(Schema.NullOr(Schema.String)),
   provider: Schema.optional(Schema.NullOr(Schema.String)),
+  environmentId: Schema.optional(Schema.NullOr(Schema.String)),
   s3EnvironmentId: Schema.optional(Schema.NullOr(Schema.String)),
   tags: Schema.optional(Schema.Record(Schema.String, Schema.String)),
   gateway: Schema.optional(Schema.NullOr(Schema.Array(JsonSandboxUrlSchema))),
@@ -698,6 +706,7 @@ export function parseSandboxListOutput(
     const profileInfo = profiles.find((profile) => profile.name === entry.profile);
     const hasSshPlugin = profileInfo?.hasSshPlugin ?? false;
     const hasS3Plugin = Boolean(profileInfo?.hasS3Plugin || entry.s3EnvironmentId);
+    const canonicalEnvironmentId = present(entry.environmentId) ?? present(entry.s3EnvironmentId);
     const urls = normalizeSandboxPublishedUrls(entry.gateway, entry.urls);
     const provider = present(entry.provider);
     const sleepThreads =
@@ -725,6 +734,7 @@ export function parseSandboxListOutput(
       hasSshPlugin,
       ...(hasS3Plugin ? { hasS3Plugin: true } : {}),
       ...(provider ? { provider } : {}),
+      ...(canonicalEnvironmentId ? { environmentId: canonicalEnvironmentId } : {}),
       ...(entry.s3EnvironmentId ? { s3EnvironmentId: entry.s3EnvironmentId } : {}),
       ...(entry.tags && Object.keys(entry.tags).length > 0 ? { tags: { ...entry.tags } } : {}),
       ...(urls.length > 0 ? { urls } : {}),

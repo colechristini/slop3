@@ -60,7 +60,7 @@ export function controlPlaneSandboxHost(url: string): ControlPlaneSandboxHost {
 export function resolveSandboxHost<Candidate extends SandboxHostCandidate>(input: {
   readonly environments: ReadonlyArray<Candidate>;
   readonly preferredEnvironmentId: string | undefined;
-  readonly sandboxEnvironments: Readonly<Record<string, string>>;
+  readonly sandboxEnvironmentIds?: ReadonlySet<EnvironmentId>;
   readonly failed?: ReadonlyArray<EnvironmentId>;
   /** The control plane set in Settings, normalized; null or absent when there is none. */
   readonly controlPlaneUrl?: string | null;
@@ -71,7 +71,7 @@ export function resolveSandboxHost<Candidate extends SandboxHostCandidate>(input
   const rank = (environment: Candidate) =>
     environment.environmentId === input.preferredEnvironmentId
       ? 0
-      : environment.environmentId in input.sandboxEnvironments ||
+      : input.sandboxEnvironmentIds?.has(environment.environmentId) ||
           isSandboxCatalogEntry(environment.entry)
         ? 2
         : 1;

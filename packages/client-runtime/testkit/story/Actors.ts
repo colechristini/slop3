@@ -25,6 +25,7 @@ import {
 } from "../../src/connection/model.ts";
 import type * as ConnectionWakeups from "../../src/connection/wakeups.ts";
 import type { FakeHost, FakeHostOptions } from "../FakeHost.ts";
+import type { FakeRelay } from "../FakeRelay.ts";
 import {
   ClientStoryStepError,
   dropSocketsSafe,
@@ -153,16 +154,7 @@ export const Host = {
 };
 
 export const Relay = {
-  linkHost(
-    ref: HostRef,
-    options?: {
-      readonly httpBaseUrl?: string;
-      readonly wsBaseUrl?: string;
-      readonly status?: "online" | "offline";
-      readonly checkedAt?: string;
-      readonly descriptor?: ExecutionEnvironmentDescriptor;
-    },
-  ): StoryStep {
+  linkHost(ref: HostRef, options?: Parameters<FakeRelay["linkHost"]>[1]): StoryStep {
     return doStep(`relay links ${ref.environmentId}`, (state) => {
       state.relay.linkHost(state.host(ref), options);
     });

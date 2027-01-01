@@ -1,0 +1,1 @@
+ALTER TABLE "relay_environment_links" ADD COLUMN "sandbox_metadata_json" jsonb;

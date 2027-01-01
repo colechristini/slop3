@@ -1,7 +1,3 @@
-import {
-  RelayConnectionRegistration,
-  RelayConnectionTarget,
-} from "@t3tools/client-runtime/connection";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import {
   executeAtomQuery,
@@ -9,23 +5,43 @@ import {
   selectEnvironmentQueryData,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
-import { createSandboxEnvironmentAtoms } from "@t3tools/client-runtime/state/sandbox";
+import {
+  createDirectControlPlaneAtoms,
+  createSandboxEnvironmentAtoms,
+  normalizeSandboxControlPlaneUrl,
+} from "@t3tools/client-runtime/state/sandbox";
 import {
   canWakeDisconnectedSandbox,
+  CONTROL_PLANE_SANDBOX_HOST,
   extractSandboxNameFromCatalogEntry,
   inheritedSandboxServerSettingsPatch,
+  isControlPlaneSandboxHost,
   isSandboxCatalogEntry,
-  resolveSandboxSleepState,
+  normalizeSandboxAuthority,
   type SandboxSleepState,
 } from "@t3tools/client-runtime/state/sandbox-logic";
+import {
+  createSandboxReadyAtom,
+  createSandboxRuntime,
+  ensureRelayCatalogConnection,
+  waitForBooleanAtom,
+} from "@t3tools/client-runtime/state/sandbox-runtime";
 import { AuthOrchestrationOperateScope } from "@t3tools/contracts/auth";
 import { type EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import {
+  type SandboxAuthority,
+  type SandboxCatalogMetadata,
+  type SandboxConnectionInfo,
+  type SandboxControlPlane,
+  type SandboxControlPlaneSignInState,
   type SandboxEnsureEvent,
   type SandboxEntry,
+  SandboxOperationError,
   type SandboxSleepThreadSnapshot,
 } from "@t3tools/contracts/sandbox";
+import * as ControlPlaneSandboxes from "@t3tools/shared/sandbox/controlPlaneSandboxes";
 import { displaySandboxName } from "@t3tools/shared/sandbox/sandboxNames";
+import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Atom from "effect/reactivity/Atom";
@@ -33,35 +49,156 @@ import { msg } from "gt-i18n";
 
 import { connectionAtomRuntime } from "../connection/runtime.ts";
 import { m } from "../i18n/messages.ts";
+import { randomUUID } from "../platform/native.ts";
+import { relayEnvironmentDiscovery } from "./cloud.ts";
 import {
   connectExpectedPairingUrl,
   environmentCatalog,
   environmentPresentations,
   environmentShell,
   isDeletedSandboxEnvironment,
-  isDeletedSandboxEnvironmentAtom,
   sandboxNameScriptAtom,
 } from "./environments.ts";
+import { preferencesAtom, readPreferences } from "./preferences.ts";
 import { appAtomRegistry } from "./registry.ts";
+import { controlPlaneSignIns } from "./sandboxControlPlaneSignIn.ts";
 import { environmentSession, serverEnvironment, sessionHasScope } from "./server.ts";
 
 const SANDBOX_ENV_READY_TIMEOUT_MS = 30_000;
 const SANDBOX_STATUS_WAIT_TIMEOUT_MS = 10_000;
 
-const commands = createSandboxEnvironmentAtoms(connectionAtomRuntime, {
-  controlPlane: async () => undefined,
+const statusInput = {};
+
+function configuredControlPlaneUrl(): string | null {
+  return normalizeSandboxControlPlaneUrl(readPreferences().sandboxControlPlaneUrl);
+}
+
+function authorityForHost(hostEnvironmentId: EnvironmentId | null): SandboxAuthority | null {
+  const url = configuredControlPlaneUrl();
+  if (isControlPlaneSandboxHost(hostEnvironmentId) || url !== null) {
+    return url !== null ? normalizeSandboxAuthority({ kind: "control-plane", url }) : null;
+  }
+  return hostEnvironmentId !== null ? { kind: "host-environment", hostEnvironmentId } : null;
+}
+
+const controlPlaneForRequest = async (): Promise<SandboxControlPlane | undefined> => {
+  const url = configuredControlPlaneUrl();
+  if (url === null) return undefined;
+  return (await controlPlaneSignIns.controlPlane(url).catch(() => null)) ?? { url };
+};
+
+async function requireDirectControlPlane(): Promise<SandboxControlPlane> {
+  const url = configuredControlPlaneUrl();
+  if (url === null) {
+    throw new SandboxOperationError({
+      message: m(msg("Set a control plane in Settings → Sandboxes first.")),
+    });
+  }
+  const controlPlane = await controlPlaneSignIns.controlPlane(url).catch(() => null);
+  if (!controlPlane) {
+    throw new SandboxOperationError({
+      message: m(msg`Sign in to the control plane at ${{ url }} to manage sandboxes from here.`),
+    });
+  }
+  return controlPlane;
+}
+
+const isShellHydrated = (environmentId: EnvironmentId) =>
+  !AsyncResult.isInitial(appAtomRegistry.get(environmentShell.stateAtom(environmentId)));
+
+const localThreadCount = (environmentId: EnvironmentId) =>
+  Option.match(appAtomRegistry.get(environmentShell.stateValueAtom(environmentId)).snapshot, {
+    onNone: () => 0,
+    onSome: (snapshot) => snapshot.threads.length + snapshot.archivedThreads.length,
+  });
+
+const persistSandboxMetadata = async (
+  environmentId: EnvironmentId,
+  sandbox: SandboxCatalogMetadata | null,
+): Promise<void> => {
+  await runAtomCommand(
+    appAtomRegistry,
+    environmentCatalog.setSandboxMetadata,
+    { environmentId, sandbox },
+    { label: "nitro:sandbox:set-metadata", reportFailure: false, reportDefect: false },
+  );
+};
+
+const removeSandboxEnvironment = async (environmentId: EnvironmentId): Promise<void> => {
+  await runAtomCommand(
+    appAtomRegistry,
+    environmentCatalog.remove,
+    { environmentId, recordRemoval: false },
+    { label: "nitro:sandbox:forget-environment", reportFailure: false, reportDefect: false },
+  );
+};
+
+const relayDiscoveryStateViewAtom = Atom.make((get) =>
+  get(relayEnvironmentDiscovery.stateValueAtom),
+).pipe(Atom.withLabel("nitro:sandbox:relay-discovery-view"));
+
+const sandboxRuntime = createSandboxRuntime({
+  registry: appAtomRegistry,
+  labelPrefix: "nitro-sandbox",
+  catalogValueAtom: environmentCatalog.catalogValueAtom,
+  presentationsAtom: environmentPresentations.presentationsAtom,
+  relayDiscoveryStateAtom: relayDiscoveryStateViewAtom,
+  isShellHydrated,
+  localThreadCount,
+  setSandboxMetadata: persistSandboxMetadata,
+  removeEnvironment: removeSandboxEnvironment,
 });
+
+const controlPlaneUrlAtom = Atom.make((get) =>
+  normalizeSandboxControlPlaneUrl(get(preferencesAtom).sandboxControlPlaneUrl),
+).pipe(Atom.withLabel("nitro:sandbox:control-plane-url"));
+
+const controlPlaneAccountAtom = Atom.make((get) => {
+  const url = get(controlPlaneUrlAtom);
+  return Effect.promise((): Promise<SandboxControlPlaneSignInState | null> =>
+    url === null ? Promise.resolve(null) : controlPlaneSignIns.state(url).catch(() => null),
+  );
+}).pipe(Atom.keepAlive, Atom.withLabel("nitro:sandbox:control-plane-account"));
+
+const controlPlaneSignedInAtom = Atom.make((get) => {
+  const account = get(controlPlaneAccountAtom);
+  return AsyncResult.isSuccess(account) && account.value?.signedIn === true;
+}).pipe(Atom.keepAlive, Atom.withLabel("nitro:sandbox:control-plane-signed-in"));
+
+const commands = createSandboxEnvironmentAtoms(connectionAtomRuntime, {
+  controlPlane: controlPlaneForRequest,
+  onStatus: (result, hostEnvironmentId) => {
+    const authority = authorityForHost(hostEnvironmentId);
+    if (authority !== null) {
+      sandboxRuntime.reconcileStatus(authority, result);
+    }
+  },
+});
+
+const directControlPlane = createDirectControlPlaneAtoms({
+  registry: appAtomRegistry,
+  hostAtoms: commands,
+  urlAtom: controlPlaneUrlAtom,
+  signedInAtom: controlPlaneSignedInAtom,
+  requireControlPlane: requireDirectControlPlane,
+  onStatus: (result) => {
+    const url = configuredControlPlaneUrl();
+    if (url !== null) {
+      sandboxRuntime.reconcileStatus({ kind: "control-plane", url }, result);
+    }
+  },
+  labelPrefix: "nitro:sandbox",
+});
+
 const busyActionAtom = Atom.family((_id: EnvironmentId) =>
   Atom.make<"wake" | "sleep" | null>(null),
 );
-const wakingSandboxNameAtom = Atom.family((_id: EnvironmentId) => Atom.make<string | null>(null));
-const statusInput = {};
 
 export const sandboxWakingLabelAtom = Atom.family((environmentId: EnvironmentId) =>
   Atom.make((get): string | null => {
-    if (get(busyActionAtom(environmentId)) !== "wake") return null;
-    const name = get(wakingSandboxNameAtom(environmentId));
-    return name ? displaySandboxName(name, get(sandboxNameScriptAtom)) : null;
+    const wakeState = get(sandboxRuntime.wakeStateAtom(environmentId));
+    if (wakeState.status !== "waking" || !wakeState.sandboxName) return null;
+    return displaySandboxName(wakeState.sandboxName, get(sandboxNameScriptAtom));
   }),
 );
 
@@ -69,51 +206,31 @@ export type WakeSandboxForSendResult =
   | { readonly status: "already-awake" | "woken" | "not-wakeable" }
   | { readonly status: "failed"; readonly sandboxName: string; readonly message: string };
 
-const inFlightWakes = new Map<
-  EnvironmentId,
-  { readonly sandboxName: string; readonly promise: Promise<void> }
->();
-
 function environmentReadyAtom(environmentId: EnvironmentId) {
-  return Atom.make(
-    (get) =>
-      get(environmentPresentations.connectionPhaseAtom(environmentId)) === "connected" &&
-      get(environmentShell.statusAtom(environmentId)) === "live" &&
-      Option.isSome(get(environmentShell.stateValueAtom(environmentId)).snapshot) &&
-      get(serverEnvironment.configValueAtom(environmentId)) !== null &&
-      sessionHasScope(
-        get(environmentSession.sessionStateAtom(environmentId)),
-        AuthOrchestrationOperateScope,
-      ),
-  );
+  return createSandboxReadyAtom({
+    environmentId,
+    presentationsAtom: environmentPresentations.presentationsAtom,
+    requireConnectedPhase: true,
+    shellStatusAtom: environmentShell.statusAtom(environmentId),
+    shellStateValueAtom: environmentShell.stateValueAtom(environmentId),
+    serverConfigValueAtom: serverEnvironment.configValueAtom(environmentId),
+    sessionStateAtom: environmentSession.sessionStateAtom(environmentId),
+    sessionHasScope,
+    operateScope: AuthOrchestrationOperateScope,
+    label: `nitro:sandbox:ready:${environmentId}`,
+  });
 }
 
 export function isSandboxEnvironmentReady(environmentId: EnvironmentId): boolean {
   return appAtomRegistry.get(environmentReadyAtom(environmentId));
 }
 
-function waitForAtom(atom: Atom.Atom<boolean>, timeoutMs: number): Promise<boolean> {
-  if (appAtomRegistry.get(atom)) return Promise.resolve(true);
-  return new Promise((resolve) => {
-    let unsubscribe: (() => void) | null = null;
-    const finish = (value: boolean) => {
-      clearTimeout(timeout);
-      unsubscribe?.();
-      resolve(value);
-    };
-    const timeout = setTimeout(() => finish(false), timeoutMs);
-    unsubscribe = appAtomRegistry.subscribe(atom, (value) => {
-      if (value) finish(true);
-    });
-    if (appAtomRegistry.get(atom)) finish(true);
-  });
-}
-
 async function waitForSandboxEnvironmentReady(
   environmentId: EnvironmentId,
   sandboxName: string,
 ): Promise<void> {
-  const readyOk = await waitForAtom(
+  const readyOk = await waitForBooleanAtom(
+    appAtomRegistry,
     environmentReadyAtom(environmentId),
     SANDBOX_ENV_READY_TIMEOUT_MS,
   );
@@ -138,80 +255,33 @@ export interface NitroSandboxSleepInfo {
   >;
 }
 
-export const sandboxSleepInfoByEnvironmentIdAtom = Atom.make((get): NitroSandboxSleepInfo => {
-  const presentations = get(environmentPresentations.presentationsAtom);
-  const stateByEnvironmentId = new Map<EnvironmentId, SandboxSleepState>();
-  const threadsByEnvironmentId = new Map<
-    EnvironmentId,
-    ReadonlyMap<string, SandboxSleepThreadSnapshot>
-  >();
-  const hostStatuses: Array<ReadonlyArray<SandboxEntry>> = [];
-  for (const [hostId, host] of presentations) {
-    if (
-      host.connection.phase !== "connected" ||
-      isSandboxCatalogEntry(host.entry) ||
-      !get(commands.ensure.permissionAtom(hostId))
-    ) {
-      continue;
-    }
-    const status = selectEnvironmentQueryData(
-      get(commands.status({ environmentId: hostId, input: statusInput })),
-    );
-    if (status?.available && status.error === null) {
-      hostStatuses.push(status.sandboxes);
-    }
-  }
-  for (const [environmentId, target] of presentations) {
-    if (target.entry.target._tag === "PrimaryConnectionTarget") continue;
-    const savedName = extractSandboxNameFromCatalogEntry(target.entry);
-    let matched: SandboxEntry | undefined;
-    for (const sandboxes of hostStatuses) {
-      matched =
-        sandboxes.find((box) => box.s3EnvironmentId === environmentId) ??
-        (savedName
-          ? sandboxes.find((box) => !box.s3EnvironmentId && box.name === savedName)
-          : undefined);
-      if (matched) break;
-    }
-    const isSandbox = matched !== undefined || isSandboxCatalogEntry(target.entry);
-    if (!isSandbox) continue;
-    const sleepState = resolveSandboxSleepState({
-      sandboxStatus: matched?.status ?? null,
-      connectionPhase: target.connection.phase,
-      connectionError: target.connection.error,
-      isWaking: get(busyActionAtom(environmentId)) === "wake",
-      isDeleted: get(isDeletedSandboxEnvironmentAtom(environmentId)),
-    });
-    if (sleepState !== null) {
-      stateByEnvironmentId.set(environmentId, sleepState);
-      if (sleepState === "asleep" && matched?.sleepThreads && matched.sleepThreads.length > 0) {
-        threadsByEnvironmentId.set(
-          environmentId,
-          new Map(matched.sleepThreads.map((t) => [t.threadId, t])),
-        );
-      }
-    }
-  }
-  return { stateByEnvironmentId, threadsByEnvironmentId };
-}).pipe(Atom.withLabel("nitro:sandbox-sleep-info-by-environment"));
+export const sandboxSleepInfoByEnvironmentIdAtom: Atom.Atom<NitroSandboxSleepInfo> =
+  sandboxRuntime.sandboxSleepInfoAtom;
 
 export function isAsleepSandboxEnvironment(environmentId: EnvironmentId): boolean {
-  return (
-    appAtomRegistry
-      .get(sandboxSleepInfoByEnvironmentIdAtom)
-      .stateByEnvironmentId.get(environmentId) === "asleep"
-  );
+  return sandboxRuntime.isAsleepSandboxEnvironment(environmentId);
 }
 
-export const asleepSandboxIdsAtom = Atom.make((get): string => {
-  const sleepStates = get(sandboxSleepInfoByEnvironmentIdAtom).stateByEnvironmentId;
-  const ids: Array<EnvironmentId> = [];
-  for (const [environmentId, state] of sleepStates) {
-    if (state === "asleep") ids.push(environmentId);
-  }
-  ids.sort();
-  return ids.join("\n");
-}).pipe(Atom.withLabel("nitro:sandbox:asleep-ids"));
+export const asleepSandboxIdsAtom = sandboxRuntime.asleepSandboxIdsAtom;
+
+function syntheticSandboxEntryFromMetadata(sandbox: SandboxCatalogMetadata): SandboxEntry | null {
+  if (sandbox.lifecycle === "deleted") return null;
+  return {
+    name: sandbox.sandboxName,
+    profile: sandbox.profile ?? "",
+    status: sandbox.lifecycle,
+    since: null,
+    owner: null,
+    repo: sandbox.repo ?? null,
+    branch: null,
+    kind: null,
+    sshHost: null,
+    hasT3Plugin: false,
+    hasSshPlugin: false,
+    hasS3Plugin: true,
+    ...(sandbox.sleepThreads ? { sleepThreads: sandbox.sleepThreads } : {}),
+  };
+}
 
 export const disconnectedSandboxAtom = Atom.family((environmentId: EnvironmentId) =>
   Atom.make((get) => {
@@ -219,36 +289,118 @@ export const disconnectedSandboxAtom = Atom.family((environmentId: EnvironmentId
     if (
       target?.entry.target._tag === "PrimaryConnectionTarget" ||
       target?.connection.phase === "connected" ||
-      get(isDeletedSandboxEnvironmentAtom(environmentId))
-    )
+      get(sandboxRuntime.isDeletedSandboxEnvironmentAtom(environmentId))
+    ) {
       return null;
+    }
+    const wakeState = get(sandboxRuntime.wakeStateAtom(environmentId));
+    const waking = wakeState.status === "waking";
+    const busy = waking || get(busyActionAtom(environmentId)) !== null;
+    const liveRecord = get(sandboxRuntime.discoveredSandboxesByIdAtom).get(environmentId);
+    if (liveRecord) {
+      const hostId =
+        liveRecord.authority.kind === "control-plane"
+          ? CONTROL_PLANE_SANDBOX_HOST
+          : liveRecord.authority.hostEnvironmentId;
+      const canSleep =
+        liveRecord.sandbox.status === "awake" &&
+        (isControlPlaneSandboxHost(hostId) || get(commands.sleep.permissionAtom(hostId)));
+      return {
+        hostId,
+        sandbox: liveRecord.sandbox,
+        busy,
+        waking,
+        canWake: canWakeDisconnectedSandbox(target?.connection),
+        canSleep,
+      };
+    }
+
     const savedName = target ? extractSandboxNameFromCatalogEntry(target.entry) : null;
+    const bound = target?.entry.sandbox;
+    const preferredAuthority = bound?.authority;
+    const controlPlaneUrl = normalizeSandboxControlPlaneUrl(
+      get(preferencesAtom).sandboxControlPlaneUrl,
+    );
+    const directControlPlaneActive = controlPlaneUrl !== null && get(controlPlaneSignedInAtom);
+    if (directControlPlaneActive && bound !== undefined) {
+      const status = selectEnvironmentQueryData(
+        get(directControlPlane.statusAtom(CONTROL_PLANE_SANDBOX_HOST)),
+      );
+      const matched =
+        status?.available && status.error === null
+          ? status.sandboxes.find(
+              (box) =>
+                (box.environmentId ?? box.s3EnvironmentId) === environmentId ||
+                box.name === bound.sandboxName,
+            )
+          : undefined;
+      const fallback = syntheticSandboxEntryFromMetadata(bound);
+      const sandbox = matched ?? fallback;
+      if (sandbox) {
+        return {
+          hostId: CONTROL_PLANE_SANDBOX_HOST,
+          sandbox,
+          busy,
+          waking,
+          canWake: canWakeDisconnectedSandbox(target?.connection),
+          canSleep: sandbox.status === "awake",
+        };
+      }
+    }
+
     for (const [hostId, host] of get(environmentPresentations.presentationsAtom)) {
       if (
         hostId === environmentId ||
         host.connection.phase !== "connected" ||
         isSandboxCatalogEntry(host.entry) ||
         !get(commands.ensure.permissionAtom(hostId))
-      )
+      ) {
         continue;
+      }
+      if (
+        preferredAuthority?.kind === "host-environment" &&
+        preferredAuthority.hostEnvironmentId !== hostId
+      ) {
+        continue;
+      }
       const status = selectEnvironmentQueryData(
         get(commands.status({ environmentId: hostId, input: statusInput })),
       );
       if (!status?.available || status.error !== null) continue;
       const sandbox =
-        status.sandboxes.find((box) => box.s3EnvironmentId === environmentId) ??
+        status.sandboxes.find(
+          (box) => (box.environmentId ?? box.s3EnvironmentId) === environmentId,
+        ) ??
         (savedName
-          ? status.sandboxes.find((box) => !box.s3EnvironmentId && box.name === savedName)
+          ? status.sandboxes.find(
+              (box) => !(box.environmentId ?? box.s3EnvironmentId) && box.name === savedName,
+            )
           : undefined);
       if (!sandbox) continue;
       return {
         hostId,
         sandbox,
-        busy: get(busyActionAtom(environmentId)) !== null,
-        waking: get(busyActionAtom(environmentId)) === "wake",
+        busy,
+        waking,
         canWake: canWakeDisconnectedSandbox(target?.connection),
         canSleep: sandbox.status === "awake" && get(commands.sleep.permissionAtom(hostId)),
       };
+    }
+
+    // Dormant catalog entry whose owning host is currently offline cannot wake yet unless direct
+    // control plane is configured and signed in; check direct control plane fallback if available.
+    if (bound && directControlPlaneActive) {
+      const fallback = syntheticSandboxEntryFromMetadata(bound);
+      if (fallback) {
+        return {
+          hostId: CONTROL_PLANE_SANDBOX_HOST,
+          sandbox: fallback,
+          busy,
+          waking,
+          canWake: canWakeDisconnectedSandbox(target?.connection),
+          canSleep: false,
+        };
+      }
     }
     return null;
   }),
@@ -256,14 +408,36 @@ export const disconnectedSandboxAtom = Atom.family((environmentId: EnvironmentId
 
 type DisconnectedSandboxTarget = NonNullable<Atom.Type<ReturnType<typeof disconnectedSandboxAtom>>>;
 
+function collectNonSandboxConnectedConfigs(excludeEnvironmentId: EnvironmentId) {
+  const entries = appAtomRegistry.get(environmentCatalog.catalogValueAtom).entries;
+  const configs: Array<
+    NonNullable<Atom.Type<ReturnType<typeof serverEnvironment.configValueAtom>>>
+  > = [];
+  for (const [envId, entry] of entries) {
+    if (envId === excludeEnvironmentId) continue;
+    if (isSandboxCatalogEntry(entry)) continue;
+    const presentation = appAtomRegistry.get(environmentPresentations.presentationAtom(envId));
+    if (presentation?.connection.phase !== "connected") continue;
+    const config = appAtomRegistry.get(serverEnvironment.configValueAtom(envId));
+    if (config !== null) configs.push(config);
+  }
+  return configs;
+}
+
 async function syncInheritedSandboxSettings(input: {
   readonly sourceEnvironmentId: EnvironmentId;
   readonly sandboxEnvironmentId: EnvironmentId;
 }): Promise<void> {
   const { sourceEnvironmentId, sandboxEnvironmentId } = input;
   if (sourceEnvironmentId === sandboxEnvironmentId) return;
+  const sourceConfig = isControlPlaneSandboxHost(sourceEnvironmentId)
+    ? null
+    : appAtomRegistry.get(serverEnvironment.configValueAtom(sourceEnvironmentId));
   const patch = inheritedSandboxServerSettingsPatch({
-    source: appAtomRegistry.get(serverEnvironment.configValueAtom(sourceEnvironmentId)),
+    source: sourceConfig,
+    ...(sourceConfig === null
+      ? { fallbackSources: collectNonSandboxConnectedConfigs(sandboxEnvironmentId) }
+      : {}),
     sandbox: appAtomRegistry.get(serverEnvironment.configValueAtom(sandboxEnvironmentId)),
   });
   if (!patch) return;
@@ -278,88 +452,119 @@ async function syncInheritedSandboxSettings(input: {
   );
 }
 
-function wakeSandboxTarget(
+async function wakeSandboxTarget(
   environmentId: EnvironmentId,
   target: DisconnectedSandboxTarget,
 ): Promise<void> {
-  const existing = inFlightWakes.get(environmentId);
-  if (existing) return existing.promise;
   const {
     hostId,
     sandbox: { name, profile },
   } = target;
-  appAtomRegistry.set(busyActionAtom(environmentId), "wake");
-  appAtomRegistry.set(wakingSandboxNameAtom(environmentId), name);
-  let entry: { readonly sandboxName: string; readonly promise: Promise<void> } | undefined;
-  const promise = (async () => {
-    try {
-      let readyEvent: SandboxEnsureEvent | null = null;
-      let lastEvent: SandboxEnsureEvent | null = null;
-      const result = await runAtomCommand(appAtomRegistry, commands.ensure, {
-        environmentId: hostId,
-        input: { mode: "existing", name, profile, preferServerSshBridge: true },
-        onEvent: (event) => {
-          lastEvent = event;
-          if (event.stage === "ready" && event.connection) readyEvent = event;
-        },
-      });
-      if (result._tag !== "Success") throw squashAtomCommandFailure(result);
-      const event = readyEvent ?? Option.getOrNull(result.value) ?? lastEvent;
-      if (event?.stage !== "ready" || !event.connection) {
-        throw new Error(
-          event?.error || event?.message || m(msg("Could not start or connect to the sandbox.")),
-        );
-      }
-      commands.invalidateStatus(appAtomRegistry, hostId, true);
-      const catalogEntry = appAtomRegistry
-        .get(environmentCatalog.catalogValueAtom)
-        .entries.get(environmentId);
-      if (event.connection.kind === "pairing") {
-        const paired = await runAtomCommand(appAtomRegistry, connectExpectedPairingUrl, {
-          pairingUrl: event.connection.pairingUrl,
-          expectedEnvironmentId: environmentId,
-        });
-        if (paired._tag !== "Success") throw squashAtomCommandFailure(paired);
-      } else if (catalogEntry) {
-        if (event.connection.kind === "relay" && event.connection.environmentId !== environmentId) {
-          throw new Error(m(msg("Could not start or connect to the sandbox.")));
+  await sandboxRuntime.runSingleFlightWake({
+    environmentId,
+    sandboxName: name,
+    run: async ({ signal }) => {
+      appAtomRegistry.set(busyActionAtom(environmentId), "wake");
+      try {
+        let readyEvent:
+          | (SandboxEnsureEvent & { readonly connection?: SandboxConnectionInfo })
+          | null = null;
+        let lastEvent: SandboxEnsureEvent | null = null;
+        if (isControlPlaneSandboxHost(hostId)) {
+          const controlPlane = await requireDirectControlPlane();
+          readyEvent = await ControlPlaneSandboxes.ensure(
+            controlPlane,
+            { mode: "existing", name, ...(profile ? { profile } : {}) },
+            {
+              fetch: globalThis.fetch,
+              signal,
+              uuid: randomUUID,
+              onEvent: (event) => {
+                lastEvent = event;
+                if (event.stage === "ready" && event.connection) readyEvent = event;
+              },
+            },
+          );
+          directControlPlane.invalidateDirectStatus();
+        } else {
+          const result = await runAtomCommand(appAtomRegistry, commands.ensure, {
+            environmentId: hostId,
+            input: { mode: "existing", name, profile, preferServerSshBridge: true },
+            signal,
+            onEvent: (event) => {
+              lastEvent = event;
+              if (event.stage === "ready" && event.connection) readyEvent = event;
+            },
+          });
+          if (result._tag !== "Success") throw squashAtomCommandFailure(result);
+          readyEvent = readyEvent ?? Option.getOrNull(result.value) ?? lastEvent;
+          commands.invalidateStatus(appAtomRegistry, hostId, true);
         }
-        const reconnect = catalogEntry.enabled
-          ? await runAtomCommand(appAtomRegistry, environmentCatalog.retryNow, environmentId)
-          : await runAtomCommand(appAtomRegistry, environmentCatalog.setEnabled, {
-              environmentId,
-              enabled: true,
-            });
-        if (reconnect._tag !== "Success") throw squashAtomCommandFailure(reconnect);
-      } else if (event.connection.kind === "relay") {
-        const registered = await runAtomCommand(
-          appAtomRegistry,
-          environmentCatalog.register,
-          new RelayConnectionRegistration({
-            target: new RelayConnectionTarget({
-              environmentId: (event.connection.environmentId as EnvironmentId) ?? environmentId,
-              label: event.sandboxName ?? name,
-            }),
-          }),
-        );
-        if (registered._tag !== "Success") throw squashAtomCommandFailure(registered);
+        const event = readyEvent ?? lastEvent;
+        if (event?.stage !== "ready" || !event.connection) {
+          throw new Error(
+            event?.error || event?.message || m(msg("Could not start or connect to the sandbox.")),
+          );
+        }
+        const authority = authorityForHost(hostId);
+        const wakeMetadata: SandboxCatalogMetadata = {
+          ...(authority ? { authority } : {}),
+          sandboxName: event.sandboxName ?? name,
+          ...(profile ? { profile } : {}),
+          workspaceRoot: event.connection.sandboxWorkdir,
+          lifecycle: "awake",
+        };
+        const catalogEntry = appAtomRegistry
+          .get(environmentCatalog.catalogValueAtom)
+          .entries.get(environmentId);
+        if (event.connection.kind === "pairing") {
+          const paired = await runAtomCommand(appAtomRegistry, connectExpectedPairingUrl, {
+            pairingUrl: event.connection.pairingUrl,
+            expectedEnvironmentId: environmentId,
+          });
+          if (paired._tag !== "Success") throw squashAtomCommandFailure(paired);
+        } else if (catalogEntry || event.connection.kind === "relay") {
+          if (
+            catalogEntry &&
+            event.connection.kind === "relay" &&
+            event.connection.environmentId !== environmentId
+          ) {
+            throw new Error(m(msg("Could not start or connect to the sandbox.")));
+          }
+          if (catalogEntry) {
+            await persistSandboxMetadata(environmentId, wakeMetadata);
+          }
+          const connected = await ensureRelayCatalogConnection({
+            registry: appAtomRegistry,
+            catalogValueAtom: environmentCatalog.catalogValueAtom,
+            presentationsAtom: environmentPresentations.presentationsAtom,
+            register: environmentCatalog.register,
+            setEnabled: environmentCatalog.setEnabled,
+            retryNow: environmentCatalog.retryNow,
+            setSandboxMetadata: persistSandboxMetadata,
+            environmentId,
+            targetEnvironmentId:
+              event.connection.kind === "relay"
+                ? (event.connection.environmentId as EnvironmentId)
+                : environmentId,
+            sandboxName: event.sandboxName ?? name,
+            sandbox: wakeMetadata,
+            labelPrefix: "nitro:sandbox:wake",
+            signal,
+          });
+          if (connected && connected._tag !== "Success") throw squashAtomCommandFailure(connected);
+        }
+        await waitForSandboxEnvironmentReady(environmentId, event.sandboxName ?? name);
+        await persistSandboxMetadata(environmentId, wakeMetadata);
+        await syncInheritedSandboxSettings({
+          sourceEnvironmentId: hostId,
+          sandboxEnvironmentId: environmentId,
+        });
+      } finally {
+        appAtomRegistry.set(busyActionAtom(environmentId), null);
       }
-      await waitForSandboxEnvironmentReady(environmentId, event.sandboxName ?? name);
-      await syncInheritedSandboxSettings({
-        sourceEnvironmentId: hostId,
-        sandboxEnvironmentId: environmentId,
-      });
-    } finally {
-      if (entry && inFlightWakes.get(environmentId) === entry) {
-        inFlightWakes.delete(environmentId);
-      }
-      appAtomRegistry.set(busyActionAtom(environmentId), null);
-      appAtomRegistry.set(wakingSandboxNameAtom(environmentId), null);
-    }
-  })();
-  entry = { sandboxName: name, promise };
-  inFlightWakes.set(environmentId, entry);
-  return promise;
+    },
+  });
 }
 
 export async function runSandboxAction(
@@ -375,8 +580,9 @@ export async function runSandboxAction(
     target.sandbox.name !== expected.sandbox.name ||
     target.sandbox.profile !== expected.sandbox.profile ||
     !(action === "wake" ? target.canWake : target.canSleep)
-  )
+  ) {
     return;
+  }
   if (action === "wake") {
     await wakeSandboxTarget(environmentId, target);
     return;
@@ -387,7 +593,7 @@ export async function runSandboxAction(
   } = target;
   appAtomRegistry.set(busyActionAtom(environmentId), "sleep");
   try {
-    const result = await runAtomCommand(appAtomRegistry, commands.sleep, {
+    const result = await runAtomCommand(appAtomRegistry, directControlPlane.commands.sleep, {
       environmentId: hostId,
       input: { name, profile },
     });
@@ -400,6 +606,18 @@ export async function runSandboxAction(
 async function refreshPendingHostSandboxStatuses(environmentId: EnvironmentId): Promise<void> {
   const presentations = appAtomRegistry.get(environmentPresentations.presentationsAtom);
   const queries: Array<Promise<unknown>> = [];
+  if (configuredControlPlaneUrl() !== null && appAtomRegistry.get(controlPlaneSignedInAtom)) {
+    const directAtom = directControlPlane.statusAtom(CONTROL_PLANE_SANDBOX_HOST);
+    const current = appAtomRegistry.get(directAtom);
+    if (AsyncResult.isInitial(current) || current.waiting) {
+      queries.push(
+        executeAtomQuery(appAtomRegistry, directAtom, {
+          reportFailure: false,
+          reportDefect: false,
+        }),
+      );
+    }
+  }
   for (const [hostId, host] of presentations) {
     if (
       hostId === environmentId ||
@@ -434,7 +652,7 @@ async function refreshPendingHostSandboxStatuses(environmentId: EnvironmentId): 
 export async function wakeSandboxForSend(
   environmentId: EnvironmentId,
 ): Promise<WakeSandboxForSendResult> {
-  const existing = inFlightWakes.get(environmentId);
+  const existing = sandboxRuntime.getInFlightWake(environmentId);
   if (existing) {
     try {
       await existing.promise;
@@ -463,7 +681,7 @@ export async function wakeSandboxForSend(
   let target = appAtomRegistry.get(disconnectedSandboxAtom(environmentId));
   if (!target) {
     await refreshPendingHostSandboxStatuses(environmentId);
-    const joined = inFlightWakes.get(environmentId);
+    const joined = sandboxRuntime.getInFlightWake(environmentId);
     if (joined) {
       try {
         await joined.promise;

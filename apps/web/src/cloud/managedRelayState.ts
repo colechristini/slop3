@@ -1,5 +1,6 @@
 import { useAtomMount, useAtomValue } from "@effect/atom-react";
 import {
+  countsTowardManagedTunnelLimit,
   createManagedRelayQueryManager,
   createManagedRelayT3ChatLinkRequest,
   deregisterManagedRelayEnvironment,
@@ -292,9 +293,7 @@ export function useManagedTunnelUsage() {
   const used =
     environments.accountId === null
       ? null
-      : (environments.data?.filter(
-          (environment) => environment.endpoint.providerKind === "cloudflare_tunnel",
-        ).length ?? null);
+      : (environments.data?.filter(countsTowardManagedTunnelLimit).length ?? null);
   const cap = t3Chat.accountId !== null && t3Chat.data ? managedTunnelCap(t3Chat.data) : null;
   const firstLoad = (query: { accountId: string | null; data: unknown; isPending: boolean }) =>
     query.accountId !== null && query.data === null && query.isPending;

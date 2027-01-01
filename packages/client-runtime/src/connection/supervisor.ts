@@ -254,6 +254,7 @@ type EstablishmentEvent =
 
 export interface EnvironmentSupervisorOptions {
   readonly initiallyDesired?: boolean;
+  readonly initiallyDormant?: boolean;
   /** Route that connected last session; tried first on cold start. */
   readonly initialPreferredRouteId?: Option.Option<string>;
   readonly learnRoutes?: (input: {
@@ -474,14 +475,27 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
     Effect.map((now) => unusedSinceMs !== null && now - unusedSinceMs >= CONNECTS_AFTER_USE_MS),
   );
   const resetRetryState = yield* Ref.make(false);
-  const standbyRef = yield* Ref.make(false);
+  const standbyRef = yield* Ref.make(options?.initiallyDormant === true);
   const probeUnanswered = yield* Ref.make(false);
   const state = yield* SubscriptionRef.make<SupervisorConnectionState>(
     !initialIntent.desired
       ? availableState(initialIntent, 0)
       : initialIntent.network === "offline"
         ? offlineState(initialIntent, 0, 0, null)
-        : connectingState(initialIntent, 0, 1, null),
+        : options?.initiallyDormant === true
+          ? {
+              desired: true,
+              network: initialIntent.network,
+              phase: "backoff",
+              stage: null,
+              attempt: 0,
+              generation: 0,
+              lastFailure: null,
+              retryAt: null,
+              dormant: true,
+              refusedRouteIds: NO_REFUSED_ROUTES,
+            }
+          : connectingState(initialIntent, 0, 1, null),
   );
   const session = yield* SubscriptionRef.make<Option.Option<RpcSession.RpcSession>>(Option.none());
   const openingSession = yield* SubscriptionRef.make<Option.Option<RpcSession.RpcSession>>(
@@ -2104,10 +2118,11 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
           network: currentIntent.network,
           phase: "backoff",
           stage: null,
-          attempt: Math.max(failureCount + 1, 3),
+          attempt: latestFailure === null ? 0 : Math.max(failureCount + 1, 3),
           generation,
           lastFailure: latestFailure,
           retryAt: null,
+          dormant: true,
           refusedRouteIds: NO_REFUSED_ROUTES,
         });
         const exitedStandby = yield* waitForStandbyExit;

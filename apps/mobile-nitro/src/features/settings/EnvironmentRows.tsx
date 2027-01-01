@@ -9,7 +9,11 @@ import {
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import type { Discovery } from "@t3tools/client-runtime/relay";
 import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
-import { catalogEntryDisplayLabel } from "@t3tools/client-runtime/state/sandbox-logic";
+import {
+  catalogEntryDisplayLabel,
+  isSandboxCatalogEntry,
+  isSandboxRelayEnvironment,
+} from "@t3tools/client-runtime/state/sandbox-logic";
 import type { EnvironmentMachineKind } from "@t3tools/contracts/environment";
 import { resolveEnvironmentMachineKind } from "@t3tools/contracts/server";
 import * as Option from "effect/Option";
@@ -103,6 +107,7 @@ function useConnectionStatus(presentation: EnvironmentPresentation) {
 function CloudRowShell(props: {
   readonly label: string;
   readonly machine: EnvironmentMachineKind;
+  readonly isSandbox?: boolean;
   readonly phase: EnvironmentConnectionPhase;
   readonly statusText: string;
   readonly failed: boolean;
@@ -134,7 +139,11 @@ function CloudRowShell(props: {
       <Pressable onPress={() => setExpanded((value) => !value)} layout={{ flex: 1, gap: 2 }}>
         <View layout={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
           <StatusDot phase={props.phase} size={7} />
-          <Icon name={MACHINE_SYMBOLS[props.machine]} size={14} color={theme.secondary} />
+          <Icon
+            name={props.isSandbox ? "cube" : MACHINE_SYMBOLS[props.machine]}
+            size={14}
+            color={theme.secondary}
+          />
           <Text
             fontSize={16}
             fontWeight="bold"
@@ -189,20 +198,25 @@ function ConnectedCloudRow({ presentation }: { readonly presentation: Environmen
   const awaitingApproval = status.enabled && connection.awaitingApproval === true;
   const statusText = !live
     ? m(msg({ context: "environment is switched off" })`Off`)
-    : status.diagnosis !== null
-      ? status.diagnosis.headline
-      : environmentStatusText(
-          {
-            ...connection,
-            ...(awaitingApproval ? { awaitingApproval: true as const } : {}),
-          },
-          m,
-        );
+    : connection.dormant === true
+      ? presentation.entry.sandbox?.lifecycle === "deleted"
+        ? m(msg("Archived"))
+        : m(msg("Sleeping"))
+      : status.diagnosis !== null
+        ? status.diagnosis.headline
+        : environmentStatusText(
+            {
+              ...connection,
+              ...(awaitingApproval ? { awaitingApproval: true as const } : {}),
+            },
+            m,
+          );
   return (
     <>
       <CloudRowShell
         label={catalogEntryDisplayLabel(presentation.entry, script)}
         machine={resolveEnvironmentMachineKind(presentation.serverConfig)}
+        isSandbox={isSandboxCatalogEntry(presentation.entry)}
         phase={live ? connection.phase : "available"}
         statusText={statusText}
         failed={
@@ -249,6 +263,7 @@ function AvailableCloudRow(props: { readonly entry: AvailableRelay }) {
       machine={resolveEnvironmentMachineKind(
         status?.descriptor === undefined ? null : { environment: status.descriptor },
       )}
+      isSandbox={isSandboxRelayEnvironment(entry.environment)}
       phase={presented.connectionState}
       statusText={presented.statusText}
       failed={presented.connectionError !== null && presented.connectionState !== "unsupported"}

@@ -240,7 +240,6 @@ vi.mock("./useSandboxHost", () => ({
     defaultProfile: mocks.defaultProfileOverride ?? "",
     defaultProfileOverride: mocks.defaultProfileOverride,
     hostEnvironmentId: undefined,
-    sandboxEnvironments: {},
   }),
 }));
 

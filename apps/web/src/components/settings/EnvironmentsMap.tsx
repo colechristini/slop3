@@ -22,6 +22,7 @@ import { useGT, useMessages, plural, part, n } from "gt-react";
 import {
   AppWindowIcon,
   ArrowUpDownIcon,
+  BoxIcon,
   CheckIcon,
   CircleHelpIcon,
   CloudIcon,
@@ -117,6 +118,7 @@ import {
   type FleetViewTransform,
   isLinkEdge,
   isRouteEdge,
+  isSandboxFoldGroup,
   layoutFleetGraph,
   linkNeedsAttention,
   linkTroubleRank,
@@ -124,6 +126,10 @@ import {
   zoomFleetView,
   nextFleetNode,
 } from "@t3tools/client-runtime/environments-map";
+import {
+  resolveCatalogSandboxFleetStatus,
+  resolveRelaySandboxFleetStatus,
+} from "@t3tools/client-runtime/state/sandbox-logic";
 import {
   AccessMeter,
   accessLevel,
@@ -329,6 +335,11 @@ function useFleetGraph() {
       offersLinks,
       canWriteAccess: writable.has(environment.environmentId),
       hasLinkAddress: (machineById.get(environment.environmentId)?.urls.length ?? 0) > 0,
+      sandbox: resolveCatalogSandboxFleetStatus({
+        entry: environment.entry,
+        phase: environment.connection.phase,
+        dormant: environment.connection.dormant,
+      }),
       outgoing:
         list === undefined
           ? { state: connected && !offersLinks ? "off" : "unknown" }
@@ -344,12 +355,23 @@ function useFleetGraph() {
     environments: inputs,
     connectMachines: machines
       .filter((machine) => machine.connectOnly)
-      .map((machine) => ({
-        environmentId: machine.environmentId,
-        label: machine.label,
-        machine: machine.machine,
-        availability: connect.get(machine.environmentId)?.availability ?? "checking",
-      })),
+      .map((machine) => {
+        const discovered = connect.get(machine.environmentId);
+        const availability = discovered?.availability ?? "checking";
+        return {
+          environmentId: machine.environmentId,
+          label: machine.label,
+          machine: machine.machine,
+          availability,
+          sandbox:
+            discovered === undefined
+              ? null
+              : resolveRelaySandboxFleetStatus({
+                  environment: discovered.environment,
+                  availability,
+                }),
+        };
+      }),
     now: DateTime.makeUnsafe(nowMinute),
   });
   return { graph, environments, connectProblem };
@@ -1339,6 +1361,10 @@ function actionText(action: FleetLinkAction | null, target: string, gt: GT): str
 
 function foldGroupLabel(group: FleetFoldGroup, gt: GT): string {
   switch (group) {
+    case "active-sandboxes":
+      return gt`Active sandboxes`;
+    case "sleeping-sandboxes":
+      return gt`Sleeping sandboxes`;
     case "offline":
       return gt`Offline`;
     case "off":
@@ -1457,7 +1483,9 @@ const FleetScene = memo(function FleetScene({
         : (lit !== null && !lit.nodes.has(id)) || (matches !== null && !matches.has(id));
   // By the links it stands for: a host and a member can both be lit through other links.
   const stackLit = (stack: FleetStack) =>
-    lit === null || stack.edgeIds.some((id) => lit.edges.has(id));
+    lit === null ||
+    (focus?.kind === "stack" && focus.id === stack.id) ||
+    stack.edgeIds.some((id) => lit.edges.has(id));
   const stackDimmed = (stack: FleetStack) =>
     linkDrag !== null
       ? false
@@ -1642,16 +1670,22 @@ const FleetScene = memo(function FleetScene({
           if (geometry === undefined) return null;
           const onPath = stackLit(stack);
           return geometry.lines.map((line) => {
-            // A folded group of environments has one wire for all its routes, none in use.
+            // A folded group gets one wire for all its routes; active sandboxes stay lit.
             if (line.access === null) {
+              const wireStyle =
+                stack.group === "active-sandboxes"
+                  ? stack.reachable > 0
+                    ? ROUTE_STYLES["in-use"]
+                    : ROUTE_STYLES.trying
+                  : ROUTE_STYLES.idle;
               return (
                 <path
                   key={`${stack.id}:routes`}
                   d={line.d}
                   stroke="currentColor"
-                  strokeWidth={ROUTE_STYLES.idle.width}
-                  strokeDasharray={ROUTE_STYLES.idle.dash}
-                  className={cn(ROUTE_STYLES.idle.wire, fadeLine(lit !== null && !onPath))}
+                  strokeWidth={wireStyle.width}
+                  strokeDasharray={wireStyle.dash}
+                  className={cn(wireStyle.wire, fadeLine(lit !== null && !onPath))}
                 />
               );
             }
@@ -1848,6 +1882,8 @@ const FleetScene = memo(function FleetScene({
               <span dir={textDirection(stack.lastLabel)}>{stack.lastLabel}</span>
             </>
           );
+        const isSandboxStack = isSandboxFoldGroup(stack.group);
+        const isActiveSandboxStack = stack.group === "active-sandboxes";
         const group = stack.group === null ? null : foldGroupLabel(stack.group, gt);
         const [only] = stack.sources;
         const summary =
@@ -1857,22 +1893,25 @@ const FleetScene = memo(function FleetScene({
               ? gt`${{ access: m(accessConfig[only.access].label) }}. ${{ reachable: stack.reachable }} of ${{ count }} reachable`
               : gt`${{ reachable: stack.reachable }} of ${{ count }} reachable, from ${{ sources: stack.sources.length }} environments`;
         const spoken =
-          group !== null
-            ? gt`${{ group }}: ${{ count }} environments with no links, ${{ range }}`
-            : gt`${{ range }}, ${{ count }} machines linked from ${{
-                sources: stack.sources
-                  .map((source) => nodeById.get(source.sourceId)?.label ?? "")
-                  .join(", "),
-              }}. ${{ summary }}`;
+          isSandboxStack && group !== null
+            ? gt`${{ group }}: ${{ count }} sandboxes, ${{ range }}`
+            : group !== null
+              ? gt`${{ group }}: ${{ count }} environments with no links, ${{ range }}`
+              : gt`${{ range }}, ${{ count }} machines linked from ${{
+                  sources: stack.sources
+                    .map((source) => nodeById.get(source.sourceId)?.label ?? "")
+                    .join(", "),
+                }}. ${{ summary }}`;
         const partial = fleetStackPartial(stack);
         // The room the card adds below its name when some machines do not answer.
         const partialBand = partial ? 20 : 0;
         const ToggleIcon = stack.expanded ? FoldVerticalIcon : UnfoldVerticalIcon;
         const hidden = count - stack.shownIds.length;
+        const lifts = count >= 3 ? [8, 4] : count === 2 ? [4] : [];
         return (
           <div key={stack.id} className={fade(stackDimmed(stack))}>
             {/* The card is the same open or closed, so it does not change under the pointer. */}
-            {[8, 4].map((lift) => (
+            {lifts.map((lift) => (
               <div
                 key={lift}
                 aria-hidden
@@ -1884,7 +1923,7 @@ const FleetScene = memo(function FleetScene({
                 }}
                 className={cn(
                   "absolute rounded-lg border border-border bg-card transition-opacity duration-200 ease-out motion-reduce:transition-none",
-                  group !== null && "border-dashed",
+                  group !== null && !isActiveSandboxStack && "border-dashed",
                   stack.expanded && "opacity-0",
                 )}
               />
@@ -1904,44 +1943,83 @@ const FleetScene = memo(function FleetScene({
               className={cn(
                 nodeClass(stack.id),
                 "flex-col items-stretch overflow-clip rounded-lg border bg-card hover:border-foreground/50",
-                partialBand > 0 ? "border-warning/60" : "border-foreground/25",
-                group !== null && "border-dashed",
+                partialBand > 0
+                  ? "border-warning/60"
+                  : isActiveSandboxStack
+                    ? stack.reachable > 0
+                      ? "border-success/50"
+                      : "border-warning/50"
+                    : "border-foreground/25",
+                group !== null && !isActiveSandboxStack && "border-dashed",
                 holdsSelection(stack) && "ring-2 ring-primary ring-inset forced-colors:outline-2",
               )}
             >
               <span className="flex min-h-0 min-w-0 flex-1 flex-col justify-center px-2.5 pr-8">
-                <span className="flex items-center gap-1.5">
-                  <span
-                    dir="auto"
-                    className="truncate text-xs leading-4 font-semibold text-foreground"
-                  >
-                    {group ?? rangeLabel}
-                  </span>
-                  {group === null ? null : (
-                    <span className="shrink-0 rounded-full bg-muted px-1.5 text-2xs leading-4 text-muted-foreground tabular-nums forced-colors:border">
-                      {count}
+                {isSandboxStack ? (
+                  <>
+                    <span className="flex items-center gap-1.5">
+                      <span
+                        aria-hidden
+                        className={cn(
+                          "size-2 shrink-0 rounded-full",
+                          isActiveSandboxStack
+                            ? stack.reachable > 0
+                              ? "bg-success"
+                              : "bg-warning"
+                            : "bg-muted-foreground/50",
+                        )}
+                      />
+                      <span
+                        dir="auto"
+                        className="truncate text-xs leading-4 font-semibold text-foreground"
+                      >
+                        {group}
+                      </span>
                     </span>
-                  )}
-                </span>
-                {group !== null ? (
-                  <span className="block truncate text-2xs leading-4 text-muted-foreground">
-                    {rangeLabel}
-                  </span>
+                    <span className="mt-0.5 flex items-center gap-1.5 text-2xs leading-4 text-muted-foreground">
+                      <BoxIcon aria-hidden className="size-3 shrink-0" />
+                      <span className="shrink-0 rounded-full bg-muted px-1.5 text-2xs leading-4 tabular-nums forced-colors:border">
+                        {count}
+                      </span>
+                      <span className="truncate">{rangeLabel}</span>
+                    </span>
+                  </>
                 ) : (
-                  <span className="flex items-center gap-1.5 text-2xs leading-4 text-muted-foreground">
-                    {only !== undefined && stack.sources.length === 1 ? (
-                      <AccessMeter access={only.access} className="text-foreground/70" />
-                    ) : null}
-                    <span className="whitespace-nowrap tabular-nums">
-                      {gt`${plural(
-                        { machines: count },
-                        {
-                          one: part`${n} machine`,
-                          other: part`${n} machines`,
-                        },
-                      )}`}
+                  <>
+                    <span className="flex items-center gap-1.5">
+                      <span
+                        dir="auto"
+                        className="truncate text-xs leading-4 font-semibold text-foreground"
+                      >
+                        {group ?? rangeLabel}
+                      </span>
+                      {group === null ? null : (
+                        <span className="shrink-0 rounded-full bg-muted px-1.5 text-2xs leading-4 text-muted-foreground tabular-nums forced-colors:border">
+                          {count}
+                        </span>
+                      )}
                     </span>
-                  </span>
+                    {group !== null ? (
+                      <span className="block truncate text-2xs leading-4 text-muted-foreground">
+                        {rangeLabel}
+                      </span>
+                    ) : (
+                      <span className="flex items-center gap-1.5 text-2xs leading-4 text-muted-foreground">
+                        {only !== undefined && stack.sources.length === 1 ? (
+                          <AccessMeter access={only.access} className="text-foreground/70" />
+                        ) : null}
+                        <span className="whitespace-nowrap tabular-nums">
+                          {gt`${plural(
+                            { machines: count },
+                            {
+                              one: part`${n} machine`,
+                              other: part`${n} machines`,
+                            },
+                          )}`}
+                        </span>
+                      </span>
+                    )}
+                  </>
                 )}
               </span>
               {partialBand === 0 ? null : (
@@ -2122,13 +2200,15 @@ const FleetScene = memo(function FleetScene({
             node.kind === "connect"
               ? connectAvailabilityText(node.availability, gt)
               : connectionStateText(node, environmentById.get(node.id), false, gt);
+          const isConnectedChip = node.kind === "environment" && node.phase === "connected";
           return (
             <button
               key={node.id}
               {...focusProps(target, rect, `${node.label}, ${state}`)}
               className={cn(
                 nodeClass(node.id),
-                "gap-1.5 rounded-md border border-dashed border-foreground/25 bg-card px-2 text-foreground/90 hover:border-foreground/50 hover:text-foreground",
+                "gap-1.5 rounded-md border bg-card px-2 text-foreground/90 hover:border-foreground/50 hover:text-foreground",
+                isConnectedChip ? "border-foreground/25" : "border-dashed border-foreground/25",
                 APPEAR,
               )}
             >
@@ -2222,7 +2302,11 @@ const FleetScene = memo(function FleetScene({
                   dimmed && "opacity-60",
                 )}
               >
-                <EnvironmentMachineIcon kind={node.machine ?? "server"} className="size-3.5" />
+                {node.sandbox !== null ? (
+                  <BoxIcon aria-hidden className="size-3.5" />
+                ) : (
+                  <EnvironmentMachineIcon kind={node.machine ?? "server"} className="size-3.5" />
+                )}
                 <span
                   aria-hidden
                   className={cn(

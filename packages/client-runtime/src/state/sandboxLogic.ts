@@ -1,5 +1,9 @@
+import type { RelayClientEnvironmentRecord } from "@t3tools/contracts/relay";
 import {
   SANDBOX_CREATED_BY_TAG_KEY,
+  sandboxCanonicalEnvironmentId,
+  type SandboxAuthority,
+  type SandboxCatalogMetadata,
   type SandboxConnectionInfo,
   type SandboxEntry,
   type SandboxProfileInfo,
@@ -7,7 +11,7 @@ import {
   type SandboxStatusResult,
   sandboxNameFromLabel,
 } from "@t3tools/contracts/sandbox";
-import { type EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { type ManagedPolicySummary } from "@t3tools/contracts/managedPolicy";
 import { type ServerSettings, type ServerSettingsPatch } from "@t3tools/contracts/settings";
 import {
@@ -18,7 +22,119 @@ import { displaySandboxName, type SandboxNameScript } from "@t3tools/shared/sand
 import * as Option from "effect/Option";
 
 import type { ConnectionCatalogEntry } from "../connection/catalog.ts";
-import type { EnvironmentConnectionPresentation } from "../connection/presentation.ts";
+import type {
+  EnvironmentConnectionPhase,
+  EnvironmentConnectionPresentation,
+} from "../connection/presentation.ts";
+
+/**
+ * The sandbox "host" when a control plane is set: no environment, but this device asking the
+ * control plane itself. No real environment has this id (they are UUIDs).
+ */
+export const CONTROL_PLANE_SANDBOX_HOST = EnvironmentId.make("sbxctl-control-plane");
+
+export function isControlPlaneSandboxHost(
+  environmentId: EnvironmentId | string | null | undefined,
+): boolean {
+  return environmentId === CONTROL_PLANE_SANDBOX_HOST;
+}
+
+/** How the control plane is named where a host's label would be: its address, without https. */
+export function controlPlaneHostLabel(url: string): string {
+  return url.replace(/^https?:\/\//, "");
+}
+
+export function normalizeSandboxAuthority(authority: SandboxAuthority): SandboxAuthority {
+  return authority.kind === "control-plane"
+    ? { kind: "control-plane", url: authority.url.trim().replace(/\/+$/, "") }
+    : authority;
+}
+
+export function sandboxAuthoritiesEqual(
+  left?: SandboxAuthority | null,
+  right?: SandboxAuthority | null,
+): boolean {
+  if (!left || !right) return left == null && right == null;
+  if (left.kind !== right.kind) return false;
+  if (left.kind === "control-plane" && right.kind === "control-plane") {
+    return left.url.trim().replace(/\/+$/, "") === right.url.trim().replace(/\/+$/, "");
+  }
+  return (
+    left.kind === "host-environment" &&
+    right.kind === "host-environment" &&
+    left.hostEnvironmentId === right.hostEnvironmentId
+  );
+}
+
+function sameSleepThreads(
+  left?: ReadonlyArray<NonNullable<SandboxCatalogMetadata["sleepThreads"]>[number]>,
+  right?: ReadonlyArray<NonNullable<SandboxCatalogMetadata["sleepThreads"]>[number]>,
+): boolean {
+  const leftLen = left?.length ?? 0;
+  const rightLen = right?.length ?? 0;
+  if (leftLen !== rightLen) return false;
+  for (let index = 0; index < leftLen; index += 1) {
+    const a = left![index]!;
+    const b = right![index]!;
+    if (a.threadId !== b.threadId || a.status !== b.status || a.updatedAt !== b.updatedAt) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function sameSandboxCatalogMetadata(
+  left?: SandboxCatalogMetadata,
+  right?: SandboxCatalogMetadata,
+): boolean {
+  if (left === right) return true;
+  if (!left || !right) return false;
+  return (
+    sandboxAuthoritiesEqual(left.authority, right.authority) &&
+    left.sandboxName === right.sandboxName &&
+    left.profile === right.profile &&
+    left.repo === right.repo &&
+    left.workspaceRoot === right.workspaceRoot &&
+    left.lifecycle === right.lifecycle &&
+    sameSleepThreads(left.sleepThreads, right.sleepThreads)
+  );
+}
+
+/**
+ * Only the authority that owns a sandbox catalog entry may mark it deleted when absent from
+ * status. Unscoped legacy entries remain claimable until an authority sees them live.
+ */
+export function doesAuthorityOwnCatalogEntry(
+  entry: ConnectionCatalogEntry,
+  authority: SandboxAuthority,
+): boolean {
+  if (entry.sandbox?.authority === undefined) return false;
+  return sandboxAuthoritiesEqual(entry.sandbox.authority, authority);
+}
+
+function isCompatibleSandboxBinding(
+  entry: ConnectionCatalogEntry,
+  input: {
+    readonly authority?: SandboxAuthority | null | undefined;
+    readonly profile?: string | null | undefined;
+  },
+): boolean {
+  const bound = entry.sandbox;
+  if (!bound) return false;
+  if (
+    input.authority &&
+    bound.authority &&
+    !sandboxAuthoritiesEqual(bound.authority, input.authority)
+  ) {
+    return false;
+  }
+  const incomingProfile = input.profile?.trim();
+  const boundProfile = bound.profile?.trim();
+  if (incomingProfile && boundProfile && incomingProfile !== boundProfile) {
+    return false;
+  }
+  return true;
+}
 
 /** A saved sandbox can be woken before its own connection or session exists. */
 export function canWakeDisconnectedSandbox(
@@ -461,7 +577,7 @@ function catalogEntryProfiles(entry: ConnectionCatalogEntry) {
   );
 }
 
-export function catalogEntrySshHosts(entry: ConnectionCatalogEntry): ReadonlyArray<string> {
+function catalogEntrySshHosts(entry: ConnectionCatalogEntry): ReadonlyArray<string> {
   const hosts: string[] = [];
   for (const profile of catalogEntryProfiles(entry)) {
     if (profile._tag !== "SshConnectionProfile") continue;
@@ -498,7 +614,7 @@ function catalogEntryHasHttpOrigin(entry: ConnectionCatalogEntry, httpBaseUrl: s
 }
 
 /** All catalog labels that identify a sandbox (`<name>`, `sbx <name>`, `sbx-<name>`, SSH host, Tailscale host). */
-export function sandboxLabelsForEntry(
+function sandboxLabelsForEntry(
   sandbox: Pick<SandboxEntry, "name" | "sshHost"> & {
     readonly profile?: string | null | undefined;
   },
@@ -516,7 +632,7 @@ export function sandboxLabelsForEntry(
 }
 
 /** All trimmed non-empty target and profile labels associated with a catalog entry. */
-export function catalogEntryLabels(entry: ConnectionCatalogEntry): ReadonlyArray<string> {
+function catalogEntryLabels(entry: ConnectionCatalogEntry): ReadonlyArray<string> {
   const labels = new Set<string>();
   const targetLabel = entry.target.label.trim();
   if (targetLabel.length > 0) {
@@ -541,6 +657,11 @@ export function extractSandboxNameFromCatalogEntry(entry: ConnectionCatalogEntry
     return null;
   }
 
+  const boundName = entry.sandbox?.sandboxName.trim();
+  if (boundName && boundName.length > 0) {
+    return boundName;
+  }
+
   for (const host of catalogEntrySshHosts(entry)) {
     if (host.startsWith("sbx-") && host.length > 4) {
       return host.slice(4);
@@ -556,11 +677,99 @@ export function extractSandboxNameFromCatalogEntry(entry: ConnectionCatalogEntry
 }
 
 /**
- * Heuristic check for catalog connections created for `sbxctl` sandboxes (`sbx-<name>` SSH target,
- * `sbx <name>` label, or `sbx-<name>` label). Primary local connections are never treated as sandboxes.
+ * Recognizes sandbox catalog entries from explicit `entry.sandbox` metadata or legacy
+ * `sbx-` SSH targets / `sbx ` labels. Primary local connections are never treated as sandboxes.
  */
 export function isSandboxCatalogEntry(entry: ConnectionCatalogEntry): boolean {
-  return extractSandboxNameFromCatalogEntry(entry) !== null;
+  if (entry.target._tag === "PrimaryConnectionTarget") {
+    return false;
+  }
+  return entry.sandbox !== undefined || extractSandboxNameFromCatalogEntry(entry) !== null;
+}
+
+export function isSandboxRelayEnvironment(
+  environment: Pick<RelayClientEnvironmentRecord, "label" | "linkKind" | "sandbox">,
+): boolean {
+  if (environment.linkKind === "manual") return false;
+  return (
+    environment.linkKind === "sandbox" ||
+    environment.sandbox !== undefined ||
+    (environment.linkKind === undefined && sandboxNameFromLabel(environment.label) !== null)
+  );
+}
+
+export type SandboxFleetStatus = "active" | "sleeping";
+
+export function resolveCatalogSandboxFleetStatus(input: {
+  readonly entry: ConnectionCatalogEntry;
+  readonly phase: EnvironmentConnectionPhase;
+  readonly dormant?: boolean | undefined;
+}): SandboxFleetStatus | null {
+  if (!isSandboxCatalogEntry(input.entry)) return null;
+  if (!input.entry.enabled) return "sleeping";
+  if (input.phase === "connected") return "active";
+  if (
+    input.dormant === true ||
+    input.entry.sandbox?.lifecycle === "asleep" ||
+    input.entry.sandbox?.lifecycle === "deleted"
+  ) {
+    return "sleeping";
+  }
+  return input.phase === "connecting" || input.phase === "reconnecting" ? "active" : "sleeping";
+}
+
+export function resolveRelaySandboxFleetStatus(input: {
+  readonly environment: Pick<
+    RelayClientEnvironmentRecord,
+    "label" | "linkKind" | "sandbox" | "tunnelReleased"
+  >;
+  readonly availability: "checking" | "online" | "offline" | "error";
+}): SandboxFleetStatus | null {
+  if (!isSandboxRelayEnvironment(input.environment)) return null;
+  if (input.environment.tunnelReleased === true) return "sleeping";
+  return input.availability === "online" ? "active" : "sleeping";
+}
+
+export interface PartitionedEnvironmentLists<T> {
+  readonly pinned: ReadonlyArray<T>;
+  readonly environments: ReadonlyArray<T>;
+  readonly sandboxes: ReadonlyArray<T>;
+}
+
+export function partitionEnvironmentsForConnectionsList<T>(
+  items: ReadonlyArray<T>,
+  options: {
+    readonly isPinned: (item: T) => boolean;
+    readonly isSandbox: (item: T) => boolean;
+    readonly isActiveSandbox?: (item: T) => boolean;
+  },
+): PartitionedEnvironmentLists<T> {
+  const pinned: T[] = [];
+  const environments: T[] = [];
+  const activeSandboxes: T[] = [];
+  const sleepingSandboxes: T[] = [];
+  for (const item of items) {
+    if (options.isPinned(item)) {
+      pinned.push(item);
+      continue;
+    }
+    if (!options.isSandbox(item)) {
+      environments.push(item);
+      continue;
+    }
+    if (options.isActiveSandbox?.(item) === true) {
+      activeSandboxes.push(item);
+    } else {
+      sleepingSandboxes.push(item);
+    }
+  }
+  return {
+    pinned,
+    environments,
+    sandboxes: options.isActiveSandbox
+      ? [...activeSandboxes, ...sleepingSandboxes]
+      : sleepingSandboxes,
+  };
 }
 
 /**
@@ -580,12 +789,17 @@ export function catalogEntryDisplayLabel(
 export function findMatchingSandboxEnvironmentIds(input: {
   readonly sandboxName: string;
   readonly sshHost?: string | null;
+  readonly environmentId?: string | null;
   readonly s3EnvironmentId?: string | null;
   readonly profile?: string | null;
-  readonly persistedSandboxNames?: ReadonlyMap<EnvironmentId, string>;
   readonly catalogEntries: ReadonlyMap<EnvironmentId, ConnectionCatalogEntry>;
+  readonly authority?: SandboxAuthority | null | undefined;
   readonly hostEnvironmentId?: EnvironmentId | null;
 }): EnvironmentId[] {
+  const canonicalId = sandboxCanonicalEnvironmentId({
+    environmentId: input.environmentId,
+    s3EnvironmentId: input.s3EnvironmentId,
+  });
   const expectedSshHost = input.sshHost?.trim() || `sbx-${input.sandboxName}`;
   const expectedLabels = sandboxLabelsForEntry({
     name: input.sandboxName,
@@ -596,11 +810,14 @@ export function findMatchingSandboxEnvironmentIds(input: {
   for (const [environmentId, entry] of input.catalogEntries) {
     if (environmentId === input.hostEnvironmentId) continue;
     if (entry.target._tag === "PrimaryConnectionTarget") continue;
-    if (input.s3EnvironmentId && environmentId === input.s3EnvironmentId) {
+    if (canonicalId !== null && environmentId === canonicalId) {
       matched.push(environmentId);
       continue;
     }
-    if (input.persistedSandboxNames?.get(environmentId) === input.sandboxName) {
+    if (entry.sandbox !== undefined && !isCompatibleSandboxBinding(entry, input)) {
+      continue;
+    }
+    if (entry.sandbox?.sandboxName === input.sandboxName) {
       matched.push(environmentId);
       continue;
     }
@@ -623,13 +840,18 @@ export function findMatchingSandboxEnvironmentIds(input: {
 export function selectDisconnectedConnectableSandboxes<
   T extends Pick<
     SandboxEntry,
-    "name" | "sshHost" | "hasSshPlugin" | "hasT3Plugin" | "hasS3Plugin" | "s3EnvironmentId"
+    | "name"
+    | "sshHost"
+    | "hasSshPlugin"
+    | "hasT3Plugin"
+    | "hasS3Plugin"
+    | "environmentId"
+    | "s3EnvironmentId"
   > & { readonly profile?: string | null | undefined },
 >(input: {
   readonly sandboxes: ReadonlyArray<T>;
   readonly catalogEntries: ReadonlyMap<EnvironmentId, ConnectionCatalogEntry>;
   readonly hostEnvironmentId?: EnvironmentId | null;
-  readonly persistedSandboxNames?: ReadonlyMap<EnvironmentId, string>;
 }): T[] {
   return input.sandboxes.filter(
     (sandbox) =>
@@ -637,37 +859,45 @@ export function selectDisconnectedConnectableSandboxes<
       findMatchingSandboxEnvironmentIds({
         sandboxName: sandbox.name,
         sshHost: sandbox.sshHost ?? null,
+        environmentId: sandbox.environmentId ?? null,
         s3EnvironmentId: sandbox.s3EnvironmentId ?? null,
         profile: sandbox.profile ?? null,
-        ...(input.persistedSandboxNames
-          ? { persistedSandboxNames: input.persistedSandboxNames }
-          : {}),
         catalogEntries: input.catalogEntries,
         hostEnvironmentId: input.hostEnvironmentId ?? null,
       }).length === 0,
   );
 }
 
-/** The saved connection that reaches a sandbox: by S3 Connect environment ID, SSH host, then label. */
+/** The saved connection that reaches a sandbox: by canonical environment ID, binding, SSH host, then label. */
 export function matchSandboxConnectedEnvironment(
-  sandbox: Pick<SandboxEntry, "name" | "sshHost" | "s3EnvironmentId"> & {
+  sandbox: Pick<SandboxEntry, "name" | "sshHost" | "environmentId" | "s3EnvironmentId"> & {
     readonly profile?: string | null | undefined;
+    readonly authority?: SandboxAuthority | null | undefined;
   },
   entries: ReadonlyMap<EnvironmentId, ConnectionCatalogEntry>,
 ): EnvironmentId | null {
-  if (sandbox.s3EnvironmentId) {
-    const entry = entries.get(sandbox.s3EnvironmentId as EnvironmentId);
+  const canonicalId = sandboxCanonicalEnvironmentId(sandbox);
+  if (canonicalId !== null) {
+    const entry = entries.get(canonicalId);
     if (
       entry &&
       entry.target._tag !== "PrimaryConnectionTarget" &&
       entry.enabled &&
       entry.unsupportedReason === undefined
     ) {
-      return sandbox.s3EnvironmentId as EnvironmentId;
+      return canonicalId;
     }
   }
   for (const [environmentId, entry] of entries) {
     if (!entry.enabled || entry.unsupportedReason !== undefined) continue;
+    if (entry.target._tag === "PrimaryConnectionTarget") continue;
+    if (entry.sandbox?.sandboxName === sandbox.name && isCompatibleSandboxBinding(entry, sandbox)) {
+      return environmentId;
+    }
+  }
+  for (const [environmentId, entry] of entries) {
+    if (!entry.enabled || entry.unsupportedReason !== undefined) continue;
+    if (entry.sandbox !== undefined && !isCompatibleSandboxBinding(entry, sandbox)) continue;
     if (sandbox.sshHost && catalogEntryHasSshHost(entry, sandbox.sshHost)) {
       return environmentId;
     }
@@ -676,6 +906,7 @@ export function matchSandboxConnectedEnvironment(
   for (const [environmentId, entry] of entries) {
     if (!entry.enabled || entry.unsupportedReason !== undefined) continue;
     if (entry.target._tag === "PrimaryConnectionTarget") continue;
+    if (entry.sandbox !== undefined && !isCompatibleSandboxBinding(entry, sandbox)) continue;
     if (catalogEntryLabels(entry).some((label) => expectedLabels.has(label))) {
       return environmentId;
     }
@@ -684,12 +915,11 @@ export function matchSandboxConnectedEnvironment(
 }
 
 /**
- * Finds the `SandboxEntry` corresponding to a saved environment ID, prioritizing explicit
- * `s3EnvironmentId` links over connected-environment matching, persisted names, and legacy SSH/label
- * fallbacks.
+ * Finds the `SandboxEntry` corresponding to a saved environment ID, prioritizing canonical
+ * `environmentId`/`s3EnvironmentId` links and `entry.sandbox` ahead of legacy SSH/label fallbacks.
  */
 export function findSandboxEntryForEnvironment<
-  T extends Pick<SandboxEntry, "name" | "sshHost" | "s3EnvironmentId"> & {
+  T extends Pick<SandboxEntry, "name" | "sshHost" | "environmentId" | "s3EnvironmentId"> & {
     readonly profile?: string | null | undefined;
   },
 >(input: {
@@ -699,7 +929,7 @@ export function findSandboxEntryForEnvironment<
   readonly knownSandboxName?: string | null | undefined;
 }): T | null {
   for (const candidate of input.sandboxes) {
-    if (candidate.s3EnvironmentId === input.environmentId) {
+    if (sandboxCanonicalEnvironmentId(candidate) === input.environmentId) {
       return candidate;
     }
   }
@@ -712,11 +942,13 @@ export function findSandboxEntryForEnvironment<
   if (entry?.target._tag === "PrimaryConnectionTarget") {
     return null;
   }
+  const boundName = entry?.sandbox?.sandboxName.trim() || null;
   const knownName = input.knownSandboxName?.trim() || null;
   const extractedName = entry ? extractSandboxNameFromCatalogEntry(entry) : null;
   const entryLabels = entry ? catalogEntryLabels(entry) : [];
   for (const candidate of input.sandboxes) {
     if (
+      (boundName !== null && candidate.name === boundName) ||
       (knownName !== null && candidate.name === knownName) ||
       (extractedName !== null && candidate.name === extractedName)
     ) {
@@ -738,63 +970,156 @@ export function findSandboxEntryForEnvironment<
   return null;
 }
 
+export interface ReconciledSandboxAuthorityStatus {
+  readonly metadataUpdates: ReadonlyArray<{
+    readonly environmentId: EnvironmentId;
+    readonly sandbox: SandboxCatalogMetadata;
+  }>;
+  readonly liveEnvironmentIds: ReadonlySet<EnvironmentId>;
+  readonly matchedByEnvironmentId: ReadonlyMap<EnvironmentId, SandboxEntry>;
+  readonly deletedEnvironmentIds: ReadonlyArray<EnvironmentId>;
+  readonly deletedMetadataById: ReadonlyMap<EnvironmentId, SandboxCatalogMetadata>;
+}
+
 /**
- * Collects all catalog environment IDs (including disabled relay entries with a matching
- * `s3EnvironmentId`, persisted sandbox names, or matching labels) that correspond to the provided
- * sandboxes.
+ * Pure authority-scoped reconciliation between one sandbox status response and the catalog.
+ * Only entries owned by `authority` (or unscoped legacy entries) can be marked deleted.
  */
-export function collectMatchedSandboxEnvironmentIds(input: {
-  readonly sandboxes: ReadonlyArray<
-    Pick<SandboxEntry, "name" | "sshHost" | "s3EnvironmentId"> & {
-      readonly profile?: string | null | undefined;
-    }
-  >;
+export function reconcileSandboxAuthorityStatus(input: {
+  readonly authority: SandboxAuthority;
+  readonly status: SandboxStatusResult;
   readonly catalogEntries: ReadonlyMap<EnvironmentId, ConnectionCatalogEntry>;
-  readonly hostEnvironmentId?: EnvironmentId | null;
-  readonly persistedSandboxNames?: ReadonlyMap<EnvironmentId, string>;
-}): EnvironmentId[] {
-  const matched = new Set<EnvironmentId>();
-  const liveNames = new Set(input.sandboxes.map((sandbox) => sandbox.name));
-  const liveLabels = new Set<string>();
-  for (const sandbox of input.sandboxes) {
-    for (const label of sandboxLabelsForEntry(sandbox)) {
-      liveLabels.add(label);
+  readonly activeEnvironmentIds?: ReadonlySet<EnvironmentId>;
+}): ReconciledSandboxAuthorityStatus {
+  const empty: ReconciledSandboxAuthorityStatus = {
+    metadataUpdates: [],
+    liveEnvironmentIds: new Set(),
+    matchedByEnvironmentId: new Map(),
+    deletedEnvironmentIds: [],
+    deletedMetadataById: new Map(),
+  };
+  if (!input.status.available || input.status.error !== null) {
+    return empty;
+  }
+  const authority = normalizeSandboxAuthority(input.authority);
+  const hostEnvironmentId =
+    authority.kind === "host-environment" ? authority.hostEnvironmentId : null;
+  const matchedByEnvironmentId = new Map<EnvironmentId, SandboxEntry>();
+  const liveEnvironmentIds = new Set<EnvironmentId>();
+
+  const recordMatch = (environmentId: EnvironmentId, sandbox: SandboxEntry) => {
+    if (environmentId === hostEnvironmentId) return;
+    const entry = input.catalogEntries.get(environmentId);
+    if (entry?.target._tag === "PrimaryConnectionTarget") return;
+    liveEnvironmentIds.add(environmentId);
+    if (!matchedByEnvironmentId.has(environmentId)) {
+      matchedByEnvironmentId.set(environmentId, sandbox);
+    }
+  };
+
+  for (const sandbox of input.status.sandboxes) {
+    const canonicalId = sandboxCanonicalEnvironmentId(sandbox);
+    if (canonicalId !== null) {
+      recordMatch(canonicalId, sandbox);
+    }
+    const matchedIds = findMatchingSandboxEnvironmentIds({
+      sandboxName: sandbox.name,
+      sshHost: sandbox.sshHost ?? null,
+      environmentId: sandbox.environmentId ?? null,
+      s3EnvironmentId: sandbox.s3EnvironmentId ?? null,
+      profile: sandbox.profile,
+      authority,
+      catalogEntries: input.catalogEntries,
+      hostEnvironmentId,
+    });
+    for (const id of matchedIds) {
+      recordMatch(id, sandbox);
     }
   }
-  for (const sandbox of input.sandboxes) {
-    if (sandbox.s3EnvironmentId) {
-      const s3EnvId = sandbox.s3EnvironmentId as EnvironmentId;
-      const entry = input.catalogEntries.get(s3EnvId);
-      if (
-        entry &&
-        entry.target._tag !== "PrimaryConnectionTarget" &&
-        s3EnvId !== input.hostEnvironmentId
-      ) {
-        matched.add(s3EnvId);
-      }
-    }
-    const connectedId = matchSandboxConnectedEnvironment(sandbox, input.catalogEntries);
-    if (
-      connectedId !== null &&
-      connectedId !== input.hostEnvironmentId &&
-      input.catalogEntries.get(connectedId)?.target._tag !== "PrimaryConnectionTarget"
-    ) {
-      matched.add(connectedId);
-    }
-  }
+
   for (const [environmentId, entry] of input.catalogEntries) {
-    if (environmentId === input.hostEnvironmentId) continue;
+    if (environmentId === hostEnvironmentId) continue;
     if (entry.target._tag === "PrimaryConnectionTarget") continue;
-    const persistedName = input.persistedSandboxNames?.get(environmentId)?.trim();
-    if (persistedName && liveNames.has(persistedName)) {
-      matched.add(environmentId);
+    if (matchedByEnvironmentId.has(environmentId)) continue;
+    const matched = findSandboxEntryForEnvironment({
+      environmentId,
+      sandboxes: input.status.sandboxes,
+      catalogEntries: input.catalogEntries,
+    });
+    if (matched !== null) {
+      recordMatch(environmentId, matched);
+    }
+  }
+
+  const metadataUpdates: Array<{
+    readonly environmentId: EnvironmentId;
+    readonly sandbox: SandboxCatalogMetadata;
+  }> = [];
+  for (const [environmentId, sandbox] of matchedByEnvironmentId) {
+    const entry = input.catalogEntries.get(environmentId);
+    if (!entry || entry.target._tag === "PrimaryConnectionTarget") continue;
+    const existing = entry.sandbox;
+    // Do not let a different authority overwrite metadata already owned by another authority.
+    if (
+      existing?.authority !== undefined &&
+      !sandboxAuthoritiesEqual(existing.authority, authority)
+    ) {
       continue;
     }
-    if (catalogEntryLabels(entry).some((label) => liveLabels.has(label))) {
-      matched.add(environmentId);
+    const next: SandboxCatalogMetadata = {
+      authority,
+      sandboxName: sandbox.name,
+      ...(sandbox.profile
+        ? { profile: sandbox.profile }
+        : existing?.profile
+          ? { profile: existing.profile }
+          : {}),
+      ...(sandbox.repo ? { repo: sandbox.repo } : existing?.repo ? { repo: existing.repo } : {}),
+      ...(existing?.workspaceRoot ? { workspaceRoot: existing.workspaceRoot } : {}),
+      lifecycle: sandbox.status,
+      ...(sandbox.status === "asleep" && sandbox.sleepThreads && sandbox.sleepThreads.length > 0
+        ? { sleepThreads: sandbox.sleepThreads }
+        : {}),
+    };
+    if (!sameSandboxCatalogMetadata(existing, next)) {
+      metadataUpdates.push({ environmentId, sandbox: next });
     }
   }
-  return [...matched];
+
+  const deletedEnvironmentIds: Array<EnvironmentId> = [];
+  const deletedMetadataById = new Map<EnvironmentId, SandboxCatalogMetadata>();
+  for (const [environmentId, entry] of input.catalogEntries) {
+    if (environmentId === hostEnvironmentId) continue;
+    if (entry.target._tag === "PrimaryConnectionTarget") continue;
+    if (liveEnvironmentIds.has(environmentId)) continue;
+    if (input.activeEnvironmentIds?.has(environmentId)) continue;
+    if (!isSandboxCatalogEntry(entry)) continue;
+    if (!doesAuthorityOwnCatalogEntry(entry, authority)) continue;
+    const sandboxName =
+      entry.sandbox?.sandboxName ??
+      extractSandboxNameFromCatalogEntry(entry) ??
+      formatSandboxDisplayLabel(entry.target.label) ??
+      environmentId;
+    const existing = entry.sandbox;
+    const deletedMetadata: SandboxCatalogMetadata = {
+      authority: existing?.authority ?? authority,
+      sandboxName,
+      ...(existing?.profile ? { profile: existing.profile } : {}),
+      ...(existing?.repo ? { repo: existing.repo } : {}),
+      ...(existing?.workspaceRoot ? { workspaceRoot: existing.workspaceRoot } : {}),
+      lifecycle: "deleted",
+    };
+    deletedEnvironmentIds.push(environmentId);
+    deletedMetadataById.set(environmentId, deletedMetadata);
+  }
+
+  return {
+    metadataUpdates,
+    liveEnvironmentIds,
+    matchedByEnvironmentId,
+    deletedEnvironmentIds,
+    deletedMetadataById,
+  };
 }
 
 /**
@@ -868,33 +1193,6 @@ export function isSandboxAsleepErrorMessage(error: string | null | undefined): b
 export function isSandboxDeletedErrorMessage(error: string | null | undefined): boolean {
   if (!error) return false;
   return SANDBOX_DELETED_ERROR_PATTERNS.some((pattern) => pattern.test(error));
-}
-
-export function shouldRefreshSandboxStatusOnDisconnect(input: {
-  readonly sandboxStatus: SandboxEntry["status"] | "waking" | null | undefined;
-  readonly connectionPhase: EnvironmentConnectionPresentation["phase"] | null | undefined;
-  readonly connectionError?: string | null | undefined;
-}): boolean {
-  if (
-    input.connectionPhase === null ||
-    input.connectionPhase === undefined ||
-    input.connectionPhase === "connected" ||
-    input.connectionPhase === "connecting" ||
-    input.connectionPhase === "offline"
-  ) {
-    return false;
-  }
-  if (isSandboxAsleepErrorMessage(input.connectionError) && input.sandboxStatus !== "asleep") {
-    return true;
-  }
-  if (isSandboxDeletedErrorMessage(input.connectionError) && input.sandboxStatus !== null) {
-    return true;
-  }
-  return (
-    (input.connectionPhase === "reconnecting" || input.connectionPhase === "error") &&
-    input.sandboxStatus !== "asleep" &&
-    input.sandboxStatus !== "waking"
-  );
 }
 
 /**

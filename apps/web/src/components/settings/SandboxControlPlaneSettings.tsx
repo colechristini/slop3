@@ -13,7 +13,10 @@ import {
 import * as Option from "effect/Option";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { part, plural, T, useGT, Var } from "gt-react";
+import { ChevronDownIcon } from "lucide-react";
 import { useState } from "react";
+
+import { cn } from "~/lib/utils";
 
 import {
   getClientSettings,
@@ -29,7 +32,14 @@ import {
   syncControlPlaneS3ConnectAccount,
   useSandboxDefaultProfileOverride,
 } from "../../state/sandbox";
-import { DEV_SANDBOX_CONTROL_PLANE_URL } from "../../state/sandboxControlPlane";
+import {
+  controlPlaneAccountAtom,
+  DEV_SANDBOX_CONTROL_PLANE_URL,
+  finishDirectControlPlaneSignIn,
+  openControlPlaneVerificationUri,
+  signOutOfControlPlaneDirect,
+  startDirectControlPlaneSignIn,
+} from "../../state/sandboxControlPlane";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { resolveEffectiveDefaultProfile } from "../BranchToolbarSandboxSelector.logic";
 import { SandboxMark, SandboxProviderLabel, useSandboxMarks } from "../sandbox/SandboxMark";
@@ -70,20 +80,14 @@ export function SandboxControlPlaneSettings({
     <>
       <SandboxConnectionRetentionRow />
       <SettingsRow
-        title={gt`Control plane`}
-        description={
-          <T>
-            An sbxctl control plane (https://…) to manage sandboxes through; they open through S3
-            Connect. Empty uses the sbx on this machine.
-          </T>
-        }
+        title={gt`sbxctl control plane URL`}
         control={
           <Input
             className="w-72"
             value={value}
             placeholder={DEV_SANDBOX_CONTROL_PLANE_URL || "https://sbx.example.com"}
             spellCheck={false}
-            aria-label={gt`Control plane address`}
+            aria-label={gt`sbxctl control plane URL`}
             onChange={(event) => setDraft(event.target.value)}
             onBlur={() => void save()}
             onKeyDown={(event) => {
@@ -94,6 +98,8 @@ export function SandboxControlPlaneSettings({
       />
       {effective && environmentId !== null ? (
         <ControlPlaneAccount environmentId={environmentId} url={effective} />
+      ) : effective ? (
+        <DirectControlPlaneAccount url={effective} />
       ) : environmentId !== null ? (
         <LocalSandboxDefaultProfile environmentId={environmentId} />
       ) : null}
@@ -138,8 +144,8 @@ function SandboxConnectionRetentionRow() {
       title={gt`Remove old sandbox connections`}
       description={
         <T>
-          Removes saved sandbox connections, and this server&apos;s links to sandboxes, that have
-          not been used for this long. Pinned and connected ones stay.
+          Drop unused sandbox connections and server links after this long. Chats and pinned
+          sandboxes stay.
         </T>
       }
       resetAction={
@@ -207,25 +213,16 @@ function SandboxDefaultProfileRow({
   const fallbackLabel =
     mode === "control_plane"
       ? result.defaultProfile
-        ? gt`Control plane default (${{ profile: result.defaultProfile }})`
+        ? gt`${{ profile: result.defaultProfile }} (control plane default)`
         : gt`Control plane default`
       : result.defaultProfile
-        ? gt`Local sbx default (${{ profile: result.defaultProfile }})`
+        ? gt`${{ profile: result.defaultProfile }} (local sbx default)`
         : gt`Local sbx default`;
 
   return (
     <SettingsRow
       id="sandbox-default-profile"
-      title={gt`Default profile`}
-      description={
-        mode === "control_plane" ? (
-          <T>
-            Default profile used on this device when creating sandboxes through this control plane.
-          </T>
-        ) : (
-          <T>Default profile used on this device when creating sandboxes with local sbx.</T>
-        )
-      }
+      title={mode === "control_plane" ? gt`Default profile` : gt`Default local profile`}
       resetAction={
         defaultProfileOverride !== null ? (
           <SettingResetButton
@@ -267,6 +264,85 @@ function SandboxDefaultProfileRow({
   );
 }
 
+/** Browser-direct sign-in to the control plane when no host environment is connected. */
+function DirectControlPlaneAccount({ url }: { readonly url: string }) {
+  const state = useAtomValue(controlPlaneAccountAtom);
+  const [code, setCode] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  if (!AsyncResult.isSuccess(state)) {
+    return (
+      <SettingsRow
+        title={<T>Account</T>}
+        description={
+          AsyncResult.isFailure(state) ? (
+            describe(Option.getOrUndefined(AsyncResult.error(state)))
+          ) : (
+            <T>Checking control plane…</T>
+          )
+        }
+      />
+    );
+  }
+  const account = state.value;
+  if (!account?.signedIn) {
+    const signIn = async () => {
+      setBusy(true);
+      setError(null);
+      try {
+        const pending = await startDirectControlPlaneSignIn(url);
+        setCode(pending.userCode);
+        await openControlPlaneVerificationUri(pending.verificationUri);
+        await finishDirectControlPlaneSignIn(pending);
+      } catch (cause) {
+        setError(cause instanceof Error ? cause.message : String(cause));
+      }
+      setCode(null);
+      setBusy(false);
+    };
+    return (
+      <SettingsRow
+        title={<T>Account</T>}
+        {...(error ? { description: error } : {})}
+        control={
+          <div className="flex items-center gap-2">
+            {code ? (
+              <span className="text-xs text-muted-foreground">
+                <T>
+                  Code{" "}
+                  <code className="font-mono text-foreground">
+                    <Var>{code}</Var>
+                  </code>
+                </T>
+              </span>
+            ) : null}
+            <Button size="xs" disabled={busy} onClick={() => void signIn()}>
+              {busy ? <T>Waiting for sign-in…</T> : <T>Sign in</T>}
+            </Button>
+          </div>
+        }
+      />
+    );
+  }
+  const who = account.email ?? account.person ?? "";
+  return (
+    <SettingsRow
+      title={<T>Account</T>}
+      description={
+        <T>
+          Signed in as <Var>{who}</Var>
+        </T>
+      }
+      control={
+        <Button size="xs" variant="outline" onClick={() => void signOutOfControlPlaneDirect(url)}>
+          <T>Sign out</T>
+        </Button>
+      }
+    />
+  );
+}
+
 /** Whether this server is signed in to the control plane; its profiles once it is. */
 function ControlPlaneAccount(props: {
   readonly environmentId: EnvironmentId;
@@ -289,7 +365,7 @@ function ControlPlaneAccount(props: {
           AsyncResult.isFailure(state) ? (
             describe(Option.getOrUndefined(AsyncResult.error(state)))
           ) : (
-            <T>Asking the control plane…</T>
+            <T>Checking control plane…</T>
           )
         }
       />
@@ -299,7 +375,6 @@ function ControlPlaneAccount(props: {
     return (
       <SettingsRow
         title={<T>Account</T>}
-        description={<T>Sign in at the control plane&apos;s sign-in page to use its profiles.</T>}
         control={<ControlPlaneSignInButton environmentId={props.environmentId} url={props.url} />}
       />
     );
@@ -405,7 +480,7 @@ function ControlPlaneProfiles({ environmentId }: { readonly environmentId: Envir
           AsyncResult.isFailure(status) ? (
             describe(Option.getOrUndefined(AsyncResult.error(status)))
           ) : (
-            <T>Asking the control plane…</T>
+            <T>Checking control plane…</T>
           )
         }
       />
@@ -461,13 +536,7 @@ function ControlPlaneProfiles({ environmentId }: { readonly environmentId: Envir
     <>
       <SettingsRow
         title={<T>Profiles</T>}
-        description={
-          result.profiles.length === 0 ? (
-            <T>No profiles yet. Create one on the control plane for everyone who signs in.</T>
-          ) : (
-            <T>Profiles served by this control plane. New profiles are kept on it for everyone.</T>
-          )
-        }
+        description={result.profiles.length === 0 ? <T>No profiles yet.</T> : undefined}
         control={
           <Button size="xs" variant="outline" onClick={() => setAdding((was) => !was)}>
             {adding ? <T>Cancel</T> : <T>New profile</T>}
@@ -678,11 +747,9 @@ function ControlPlaneTeam({ environmentId }: { readonly environmentId: Environme
       description={
         team.allowDomain ? (
           <T>
-            Who may sign in to this control plane (plus everyone at <Var>{team.allowDomain}</Var>).
+            Anyone at <Var>{team.allowDomain}</Var> can also sign in.
           </T>
-        ) : (
-          <T>Who may sign in to this control plane.</T>
-        )
+        ) : undefined
       }
       control={
         <Button size="xs" variant="outline" onClick={() => setOpen((was) => !was)}>
@@ -817,22 +884,22 @@ function ProfileSettings(props: {
   readonly provider: string;
   readonly onSetDefault: () => void;
 }) {
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(props.isDefault);
   return (
     <SettingsRow
       title={
-        <span>
-          {props.profile}
-          {props.isDefault ? (
-            <span className="text-muted-foreground">
-              {" "}
-              <T>(default)</T>
-            </span>
-          ) : null}
-        </span>
+        <T>
+          Profile: <Var>{props.profile}</Var>
+        </T>
       }
       description={
-        props.provider ? <SandboxProviderLabel description={props.provider} /> : undefined
+        props.provider || props.isDefault ? (
+          <span className="flex flex-wrap items-center gap-1.5">
+            {props.provider ? <SandboxProviderLabel description={props.provider} /> : null}
+            {props.provider && props.isDefault ? <span aria-hidden>·</span> : null}
+            {props.isDefault ? <T>Default</T> : null}
+          </span>
+        ) : undefined
       }
       control={
         <div className="flex items-center gap-1.5">
@@ -841,8 +908,20 @@ function ProfileSettings(props: {
               <T>Set as default</T>
             </Button>
           ) : null}
-          <Button size="xs" variant="outline" onClick={() => setOpen((was) => !was)}>
-            {open ? <T>Hide settings</T> : <T>Settings</T>}
+          <Button
+            size="xs"
+            variant="outline"
+            aria-expanded={open}
+            onClick={() => setOpen((was) => !was)}
+          >
+            {open ? <T>Hide</T> : <T>Show</T>}
+            <ChevronDownIcon
+              aria-hidden
+              className={cn(
+                "size-3.5 transition-transform duration-150 motion-reduce:transition-none",
+                open && "rotate-180",
+              )}
+            />
           </Button>
         </div>
       }
@@ -872,6 +951,7 @@ function ProfileSettingsList(props: {
   const gt = useGT();
   const marks = useSandboxMarks();
   const [teamQuery, setTeamQuery] = useState("");
+  const [showAllTeam, setShowAllTeam] = useState(false);
   const [removing, setRemoving] = useState(false);
   const removeProfile = useAtomCommand(sandboxEnvironment.removeProfile, { reportFailure: true });
   const settings = useAtomValue(
@@ -882,11 +962,11 @@ function ProfileSettingsList(props: {
   );
   if (!AsyncResult.isSuccess(settings)) {
     return (
-      <p className="px-1 py-2 text-xs text-muted-foreground">
+      <p className="border-t border-border/50 px-1 pt-2.5 pb-2 text-xs text-muted-foreground">
         {AsyncResult.isFailure(settings) ? (
           describe(Option.getOrUndefined(AsyncResult.error(settings)))
         ) : (
-          <T>Asking the control plane…</T>
+          <T>Checking control plane…</T>
         )}
       </p>
     );
@@ -901,6 +981,10 @@ function ProfileSettingsList(props: {
   const teamShown = team
     .filter((setting) => !query || setting.setting.toLowerCase().includes(query))
     .toSorted((a, b) => Number(isTeamKept(b)) - Number(isTeamKept(a)));
+  const collapsedTeamCount = Math.max(5, teamShown.filter(isTeamKept).length);
+  const canCollapseTeam = !query && teamShown.length > 6;
+  const visibleTeam =
+    canCollapseTeam && !showAllTeam ? teamShown.slice(0, collapsedTeamCount) : teamShown;
   const history = settings.value.history ?? [];
 
   const handleRemoveProfile = async () => {
@@ -926,63 +1010,59 @@ function ProfileSettingsList(props: {
   };
 
   return (
-    <div className="space-y-3 py-2">
-      <div className="space-y-1.5">
-        <p className="text-xs font-medium">
-          <T>Yours</T>
+    <div className="space-y-3 border-t border-border/50 pt-2.5 pb-2">
+      {yours.length === 0 && team.length === 0 && history.length === 0 ? (
+        <p className="py-1.5 text-xs text-muted-foreground">
+          <T>No custom settings configured.</T>
         </p>
-        <p className="text-xs text-muted-foreground">
-          <T>Kept by the control plane for you alone, on every device you use.</T>
-        </p>
-        {yours.map((setting) => (
-          <ProfileSettingRow
-            key={setting.setting}
-            environmentId={props.environmentId}
-            profile={props.profile}
-            setting={setting}
-            marks={marks}
-            scope="yours"
-            stored={stored}
-          />
-        ))}
-      </div>
+      ) : null}
+      {yours.length > 0 ? (
+        <div className="space-y-1.5">
+          <p className="text-xs font-medium">
+            <T>Personal</T>
+          </p>
+          <p className="text-xs text-muted-foreground">
+            <T>Shared across devices.</T>
+          </p>
+          {yours.map((setting) => (
+            <ProfileSettingRow
+              key={setting.setting}
+              environmentId={props.environmentId}
+              profile={props.profile}
+              setting={setting}
+              marks={marks}
+              scope="yours"
+              stored={stored}
+            />
+          ))}
+        </div>
+      ) : null}
       {team.length > 0 ? (
         <div className="space-y-1.5">
           <div className="flex items-center gap-2">
-            <p className="flex-1 text-xs font-medium">
-              {stored ? (
-                isAdmin ? (
-                  <T>Profile (you are an admin)</T>
-                ) : (
-                  <T>Profile</T>
-                )
-              ) : (
-                <T>Team (you are an admin)</T>
-              )}
+            <p className="flex flex-1 items-center gap-1.5 text-xs font-medium">
+              <T>Shared</T>
+              {isAdmin ? (
+                <Badge size="sm" variant="secondary">
+                  <T>Admin</T>
+                </Badge>
+              ) : null}
             </p>
-            <Input
-              className="w-48"
-              value={teamQuery}
-              placeholder={gt`Filter…`}
-              spellCheck={false}
-              aria-label={gt`Filter team settings`}
-              onChange={(event) => setTeamQuery(event.target.value)}
-            />
+            {team.length > 5 ? (
+              <Input
+                className="w-48"
+                value={teamQuery}
+                placeholder={gt`Filter…`}
+                spellCheck={false}
+                aria-label={gt`Filter team settings`}
+                onChange={(event) => setTeamQuery(event.target.value)}
+              />
+            ) : null}
           </div>
           <p className="text-xs text-muted-foreground">
-            {stored ? (
-              <T>
-                A change here updates this profile for everyone, from their next sandbox on. Reset
-                restores the control plane&apos;s defaults.
-              </T>
-            ) : (
-              <T>
-                A change here applies to everyone who uses this profile, from their next sandbox on.
-                Reset puts back what the profile&apos;s config file says.
-              </T>
-            )}
+            <T>Applies to everyone on their next sandbox.</T>
           </p>
-          {teamShown.map((setting) => (
+          {visibleTeam.map((setting) => (
             <ProfileSettingRow
               key={setting.setting}
               environmentId={props.environmentId}
@@ -993,6 +1073,17 @@ function ProfileSettingsList(props: {
               stored={stored}
             />
           ))}
+          {canCollapseTeam ? (
+            <Button size="xs" variant="ghost" onClick={() => setShowAllTeam((was) => !was)}>
+              {showAllTeam ? (
+                <T>Show fewer</T>
+              ) : (
+                <T>
+                  Show all (<Var>{teamShown.length}</Var>)
+                </T>
+              )}
+            </Button>
+          ) : null}
         </div>
       ) : null}
       {history.length > 0 ? (
@@ -1011,10 +1102,7 @@ function ProfileSettingsList(props: {
         </div>
       ) : null}
       {stored && team.length > 0 ? (
-        <div className="flex items-center justify-between gap-2 border-t border-border/60 pt-2">
-          <p className="text-xs text-muted-foreground">
-            <T>Created on this control plane. Remove once it has no sandboxes.</T>
-          </p>
+        <div className="flex justify-end pt-1">
           <Button
             size="xs"
             variant="destructive-outline"
@@ -1045,7 +1133,6 @@ function ProfileSettingRow(props: {
   readonly scope: "yours" | "team";
   readonly stored: boolean;
 }) {
-  const gt = useGT();
   const setSetting = useAtomCommand(sandboxEnvironment.setProfileSetting, { reportFailure: true });
   const [draft, setDraft] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -1062,18 +1149,6 @@ function ProfileSettingRow(props: {
   // What can be taken back out: a value of the person's own, or one kept on the control plane.
   const resettable =
     props.scope === "yours" ? props.setting.from === "yours" : isTeamKept(props.setting);
-  const label =
-    props.scope === "yours"
-      ? props.setting.from === "yours"
-        ? gt`yours`
-        : gt`default`
-      : isTeamKept(props.setting)
-        ? props.stored
-          ? gt`profile`
-          : gt`changed`
-        : props.stored
-          ? gt`default`
-          : gt`file`;
   return (
     <div className="flex items-center gap-2 text-xs">
       <span className="flex w-56 shrink-0 items-center gap-2">
@@ -1091,16 +1166,17 @@ function ProfileSettingRow(props: {
           if (event.key === "Enter" && draft !== null && draft !== current) void change(draft);
         }}
       />
-      <span className="w-14 shrink-0 text-muted-foreground">{label}</span>
-      {draft !== null && draft !== current ? (
-        <Button size="xs" disabled={busy} onClick={() => void change(draft)}>
-          {props.scope === "team" ? <T>Save for everyone</T> : <T>Save</T>}
-        </Button>
-      ) : resettable ? (
-        <Button size="xs" variant="ghost" disabled={busy} onClick={() => void change(null)}>
-          <T>Reset</T>
-        </Button>
-      ) : null}
+      <div className="flex min-w-14 shrink-0 justify-end">
+        {draft !== null && draft !== current ? (
+          <Button size="xs" disabled={busy} onClick={() => void change(draft)}>
+            {props.scope === "team" ? <T>Save for everyone</T> : <T>Save</T>}
+          </Button>
+        ) : resettable ? (
+          <Button size="xs" variant="ghost" disabled={busy} onClick={() => void change(null)}>
+            <T>Reset</T>
+          </Button>
+        ) : null}
+      </div>
     </div>
   );
 }

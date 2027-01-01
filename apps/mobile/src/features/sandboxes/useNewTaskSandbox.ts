@@ -1,3 +1,4 @@
+import { useAtomValue } from "@effect/atom-react";
 import {
   normalizeSandboxCloneBranch,
   rankSandboxesForProject,
@@ -19,6 +20,7 @@ import { stripAttachmentUploadReference } from "../../state/use-composer-drafts"
 import { useEnvironmentServerConfig } from "../../state/entities";
 import {
   findLiveSandboxWorkspace,
+  liveSandboxNamesByEnvironmentIdAtom,
   openSandbox,
   rememberSandboxProfile,
   type PreparedSandboxWorkspace,
@@ -37,19 +39,19 @@ import { useSandboxStatus } from "./useSandboxStatus";
 export function useNewTaskSandbox(options: { readonly skipInsideSandbox?: boolean } = {}) {
   const flow = useNewTaskFlow();
   const preferred = useSandboxHost();
-  const { sandboxEnvironments, defaultProfileOverride, sandboxProfileByProject } =
-    useSandboxPreferences();
+  const { defaultProfileOverride, sandboxProfileByProject } = useSandboxPreferences();
+  const liveSandboxNames = useAtomValue(liveSandboxNamesByEnvironmentIdAtom);
   // The draft's own machine hosts when it can. With a control plane set, this device asks it
   // directly, and the machine only names the project.
   const direct = isControlPlaneSandboxHost(preferred.host?.environmentId);
   const activeName = flow.selectedEnvironmentId
-    ? sandboxEnvironments[flow.selectedEnvironmentId]
+    ? liveSandboxNames.get(flow.selectedEnvironmentId)
     : undefined;
   const draftInSandbox = activeName !== undefined;
   const draftMachine = preferred.candidates.find(
     (candidate) =>
       candidate.environmentId === flow.selectedEnvironmentId &&
-      !(candidate.environmentId in sandboxEnvironments),
+      !liveSandboxNames.has(candidate.environmentId),
   );
   const host = direct ? preferred.host : (draftMachine ?? preferred.host);
   const hostId = host?.environmentId ?? null;

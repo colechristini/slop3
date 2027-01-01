@@ -9,6 +9,7 @@ import {
   hasSavedBearerRoute,
   type EnvironmentConnectionPhase,
 } from "@t3tools/client-runtime/connection";
+import { isSandboxRelayEnvironment } from "@t3tools/client-runtime/state/sandbox-logic";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type {
   EnvironmentMachineKind,
@@ -45,6 +46,8 @@ interface CloudEnvironmentRowsProps {
   readonly showcaseAvailableEnvironments?: ReadonlyArray<RelayEnvironmentView>;
   readonly showcaseSignedIn?: boolean;
   readonly showHeader?: boolean;
+  readonly sandboxFilter?: "all" | "machines" | "sandboxes";
+  readonly hideWhenEmpty?: boolean;
 }
 
 export function CloudEnvironmentRows(props: CloudEnvironmentRowsProps) {
@@ -76,12 +79,21 @@ function CloudEnvironmentRowsContent(
   const gt = useGT();
   const controller = useConnectionController();
   const discoveryAvailable = props.discoveryAvailable ?? true;
-  const availableCloudEnvironments = discoveryAvailable
+  const sandboxFilter = props.sandboxFilter ?? "all";
+  const allAvailableCloudEnvironments = discoveryAvailable
     ? (props.showcaseAvailableEnvironments ?? controller.availableRelayEnvironments)
     : [];
+  const availableCloudEnvironments =
+    sandboxFilter === "all"
+      ? allAvailableCloudEnvironments
+      : allAvailableCloudEnvironments.filter((entry) => {
+          const isSandbox = isSandboxRelayEnvironment(entry.environment);
+          return sandboxFilter === "sandboxes" ? isSandbox : !isSandbox;
+        });
   const [expandedErrorId, setExpandedErrorId] = useState<string | null>(null);
   const hasCloudRows =
     props.connectedCloudEnvironments.length > 0 || availableCloudEnvironments.length > 0;
+  if (props.hideWhenEmpty && !hasCloudRows) return null;
 
   const handleConnectCloudEnvironment = (entry: RelayEnvironmentView) =>
     controller.connectRelayEnvironment(entry.environment);
@@ -226,6 +238,7 @@ function ConnectedCloudEnvironmentRow(props: {
         awaitingApproval={enabled && presentation?.connection.awaitingApproval === true}
         errorExpanded={props.errorExpanded}
         label={environmentLabel}
+        isSandbox={props.environment.sandboxStatus != null}
         machine={resolveEnvironmentMachineKind(
           serverConfig ?? (lastDescriptor === undefined ? null : { environment: lastDescriptor }),
         )}
@@ -239,7 +252,14 @@ function ConnectedCloudEnvironmentRow(props: {
         {...(enabled || unsupported
           ? diagnosis
             ? { statusText: diagnosis.headline }
-            : {}
+            : props.environment.connectionState !== "connected" &&
+                props.environment.sandboxLifecycle === "deleted"
+              ? { statusText: gt`Archived` }
+              : props.environment.connectionState !== "connected" &&
+                  props.environment.sandboxStatus === "sleeping" &&
+                  props.environment.connectionError === null
+                ? { statusText: gt`Sleeping` }
+                : {}
           : { statusText: gt({ context: "environment is switched off" })`Off` })}
         value={enabled}
       />
@@ -259,7 +279,9 @@ function CloudEnvironmentRow(props: {
   readonly onConnect: () => void;
   readonly onToggleError: () => void;
 }) {
+  const gt = useGT();
   const m = useMessages();
+  const isSandbox = isSandboxRelayEnvironment(props.environment.environment);
   const presentation = availableCloudEnvironmentPresentation(
     {
       isStatusPending: props.environment.availability === "checking",
@@ -269,14 +291,16 @@ function CloudEnvironmentRow(props: {
     },
     m,
   );
+  const isSleepingSandbox = isSandbox && props.environment.environment.tunnelReleased === true;
 
   return (
     <CloudEnvironmentRowShell
-      connectionError={presentation.connectionError}
-      connectionErrorTraceId={presentation.connectionErrorTraceId}
-      connectionState={presentation.connectionState}
+      connectionError={isSleepingSandbox ? null : presentation.connectionError}
+      connectionErrorTraceId={isSleepingSandbox ? null : presentation.connectionErrorTraceId}
+      connectionState={isSleepingSandbox ? "available" : presentation.connectionState}
       errorExpanded={props.errorExpanded}
       label={props.environment.environment.label}
+      isSandbox={isSandbox}
       machine={resolveEnvironmentMachineKind(
         props.environment.status?.descriptor === undefined
           ? null
@@ -289,7 +313,7 @@ function CloudEnvironmentRow(props: {
       }}
       onToggleError={props.onToggleError}
       disabled={presentation.connectionState === "unsupported"}
-      statusText={presentation.statusText}
+      statusText={isSleepingSandbox ? gt`Sleeping` : presentation.statusText}
       value={false}
     />
   );
@@ -308,6 +332,7 @@ function CloudEnvironmentRowShell(props: {
   readonly disabled?: boolean;
   readonly errorExpanded: boolean;
   readonly label: string;
+  readonly isSandbox?: boolean;
   readonly machine: EnvironmentMachineKind;
   readonly onToggleError: () => void;
   readonly onValueChange: (enabled: boolean) => void;
@@ -382,11 +407,20 @@ function CloudEnvironmentRowShell(props: {
       >
         <View className="min-w-0 flex-row items-center gap-2">
           <ConnectionStatusDot state={props.connectionState} pulse={shouldPulse} size={7} />
-          <EnvironmentMachineSymbol
-            kind={props.machine}
-            size={14}
-            tintColorClassName="accent-foreground-muted"
-          />
+          {props.isSandbox ? (
+            <SymbolView
+              name="cube"
+              size={14}
+              tintColorClassName="accent-foreground-muted"
+              type="monochrome"
+            />
+          ) : (
+            <EnvironmentMachineSymbol
+              kind={props.machine}
+              size={14}
+              tintColorClassName="accent-foreground-muted"
+            />
+          )}
           <Text
             className="min-w-0 flex-shrink text-base font-t3-bold leading-snug text-foreground"
             numberOfLines={1}

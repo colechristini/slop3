@@ -1,32 +1,36 @@
-import {
-  type ConnectionCatalogEntry,
-  RelayConnectionRegistration,
-  RelayConnectionTarget,
-} from "@t3tools/client-runtime/connection";
+import { type ConnectionCatalogEntry } from "@t3tools/client-runtime/connection";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { buildProjectCreateCommand } from "@t3tools/client-runtime/operations/projects";
 import {
   isAtomCommandInterrupted,
   runAtomCommand,
   squashAtomCommandFailure,
-  type AtomCommand,
   type AtomCommandResult,
 } from "@t3tools/client-runtime/state/runtime";
 import { matchSandboxModel } from "@t3tools/client-runtime/multiple-models";
 import { startSandboxConnectionPruning } from "@t3tools/client-runtime/state/connections";
 import {
+  createDirectControlPlaneAtoms,
   createSandboxEnvironmentAtoms,
   normalizeSandboxControlPlaneUrl,
 } from "@t3tools/client-runtime/state/sandbox";
 import {
-  collectMatchedSandboxEnvironmentIds,
   findCatalogEnvironmentForSandboxConnection,
-  findSandboxEntryForEnvironment,
   inheritedSandboxServerSettingsPatch,
   isSandboxCatalogEntry,
-  isSandboxDeletedErrorMessage,
   matchSandboxConnectedEnvironment,
+  normalizeSandboxAuthority,
 } from "@t3tools/client-runtime/state/sandbox-logic";
+import {
+  createSandboxReadyAtom,
+  createSandboxRuntime,
+  ensureRelayCatalogConnection,
+  normalizeWorkspaceRoot,
+  projectTitleFromWorkdir,
+  raceWithAbort,
+  reconnectCatalogEntry,
+  waitForBooleanAtom,
+} from "@t3tools/client-runtime/state/sandbox-runtime";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import { AuthOrchestrationOperateScope } from "@t3tools/contracts/auth";
 import { CommandId, type EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
@@ -34,26 +38,17 @@ import { DEFAULT_SANDBOX_CONNECTION_RETENTION_DAYS } from "@t3tools/contracts/se
 import { type ModelSelection } from "@t3tools/contracts/modelSelection";
 import { type ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import {
-  type SandboxActionResult,
-  type SandboxAddTeamMemberInput,
+  sandboxCanonicalEnvironmentId,
+  type SandboxAuthority,
+  type SandboxCatalogMetadata,
   type SandboxConnectionInfo,
   type SandboxControlPlane,
   type SandboxControlPlaneSignInState,
-  type SandboxCreateProfileInput,
   type SandboxEnsureEvent,
   type SandboxEnsureInput,
   type SandboxEntry,
   SandboxOperationError,
-  type SandboxProfileSettingsResult,
-  type SandboxRemoveInput,
-  type SandboxRemoveProfileInput,
-  type SandboxRemoveTeamMemberInput,
-  type SandboxSetProfileSettingInput,
-  type SandboxSleepInput,
-  type SandboxSleepThreadSnapshot,
-  type SandboxStatusInput,
   type SandboxStatusResult,
-  type SandboxTeamResult,
 } from "@t3tools/contracts/sandbox";
 import type { ControlPlaneFetch } from "@t3tools/shared/sandbox/controlPlane";
 import * as ControlPlaneSandboxes from "@t3tools/shared/sandbox/controlPlaneSandboxes";
@@ -62,7 +57,6 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Atom from "effect/reactivity/Atom";
-import type * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import { useAtomValue } from "@effect/atom-react";
 import { fetch as expoFetch, type FetchRequestInit } from "expo/fetch";
 import { type M, getMessages, msg } from "gt-react-native";
@@ -80,7 +74,7 @@ import { controlPlaneSignIns } from "./sandboxControlPlaneSignIn";
 import { environmentProjects, projectEnvironment } from "./projects";
 import { relayEnvironmentDiscovery } from "./relay";
 import { environmentPresentations } from "./presentation";
-import { isControlPlaneSandboxHost } from "./sandbox-host";
+import { CONTROL_PLANE_SANDBOX_HOST, isControlPlaneSandboxHost } from "./sandbox-host";
 import { serverEnvironment } from "./server";
 import { environmentSession, sessionHasScope } from "./session";
 import { environmentShell } from "./shell";
@@ -190,249 +184,77 @@ export async function signOutOfControlPlane(): Promise<void> {
  * What a sandbox request to a host's server carries to use the control plane set in Settings:
  * this device's sign-in, or (without one) only the address, for the server's own sign-in.
  */
-const deletedSandboxOverridesAtom = Atom.make<ReadonlyMap<EnvironmentId, boolean>>(new Map()).pipe(
-  Atom.keepAlive,
-  Atom.withLabel("sandbox:deleted-overrides"),
-);
+function authorityForHost(hostEnvironmentId: EnvironmentId | null): SandboxAuthority | null {
+  const url = normalizeSandboxControlPlaneUrl(savedPreferences().sandboxControlPlaneUrl);
+  if (isControlPlaneSandboxHost(hostEnvironmentId) || url !== null) {
+    return url !== null ? normalizeSandboxAuthority({ kind: "control-plane", url }) : null;
+  }
+  return hostEnvironmentId !== null ? { kind: "host-environment", hostEnvironmentId } : null;
+}
 
-function setDeletedSandboxOverrides(
-  environmentIds: ReadonlyArray<EnvironmentId>,
-  deleted: boolean,
+const isShellHydrated = (id: EnvironmentId) =>
+  typeof environmentShell.stateAtom !== "function" ||
+  !AsyncResult.isInitial(appAtomRegistry.get(environmentShell.stateAtom(id)));
+
+const persistSandboxMetadata = async (
+  environmentId: EnvironmentId,
+  sandbox: SandboxCatalogMetadata | null,
+): Promise<void> => {
+  await runAtomCommand(
+    appAtomRegistry,
+    environmentCatalog.setSandboxMetadata,
+    { environmentId, sandbox },
+    { label: "sandbox:set-metadata", reportFailure: false, reportDefect: false },
+  );
+};
+
+const removeSandboxEnvironment = async (environmentId: EnvironmentId): Promise<void> => {
+  await runAtomCommand(
+    appAtomRegistry,
+    environmentCatalog.remove,
+    { environmentId, recordRemoval: false },
+    {
+      label: "sandbox:forget-environment",
+      reportFailure: false,
+      reportDefect: false,
+    },
+  );
+};
+
+const relayDiscoveryStateViewAtom = Atom.make((get) =>
+  relayEnvironmentDiscovery.stateValueAtom ? get(relayEnvironmentDiscovery.stateValueAtom) : null,
+).pipe(Atom.withLabel("sandbox:relay-discovery-view"));
+
+const sandboxRuntime = createSandboxRuntime({
+  registry: appAtomRegistry,
+  labelPrefix: "mobile-sandbox",
+  catalogValueAtom: environmentCatalog.catalogValueAtom,
+  presentationsAtom: environmentPresentations.presentationsAtom,
+  relayDiscoveryStateAtom: relayDiscoveryStateViewAtom,
+  isShellHydrated,
+  localThreadCount,
+  setSandboxMetadata: persistSandboxMetadata,
+  removeEnvironment: removeSandboxEnvironment,
+  onDeletedRetained: () => {
+    pruneSandboxConnectionsNow();
+  },
+});
+
+export const liveSandboxNamesByEnvironmentIdAtom = sandboxRuntime.sandboxNamesByEnvironmentIdAtom;
+export const liveSandboxProfilesByEnvironmentIdAtom =
+  sandboxRuntime.sandboxProfilesByEnvironmentIdAtom;
+export const liveSandboxSleepStatusByEnvironmentIdAtom =
+  sandboxRuntime.sandboxLifecycleStatusByEnvironmentIdAtom;
+export const liveSandboxSleepThreadsByEnvironmentIdAtom =
+  sandboxRuntime.sandboxSleepThreadsByEnvironmentIdAtom;
+
+function reconcileSandboxStatus(
+  status: SandboxStatusResult,
+  hostEnvironmentId: EnvironmentId | null,
 ): void {
-  if (environmentIds.length === 0) return;
-  appAtomRegistry.update(deletedSandboxOverridesAtom, (current) => {
-    let next: Map<EnvironmentId, boolean> | null = null;
-    for (const id of environmentIds) {
-      if (current.get(id) === deleted) continue;
-      next ??= new Map(current);
-      next.set(id, deleted);
-    }
-    return next ?? current;
-  });
-}
-
-async function recordDeletedSandboxEnvironmentIds(
-  environmentIds: ReadonlyArray<EnvironmentId>,
-): Promise<void> {
-  const unique = [...new Set(environmentIds)];
-  if (unique.length === 0) return;
-  setDeletedSandboxOverrides(unique, true);
-  const saved = savedPreferences().deletedSandboxEnvironmentIds ?? [];
-  const savedSet = new Set(saved);
-  if (unique.every((id) => savedSet.has(id))) return;
-  await runAtomCommand(
-    appAtomRegistry,
-    saveMobilePreferences,
-    {
-      transform: (current) => ({
-        deletedSandboxEnvironmentIds: [
-          ...new Set([...(current.deletedSandboxEnvironmentIds ?? []), ...unique]),
-        ],
-      }),
-    },
-    { label: "sandbox:record-deleted-environments", reportFailure: false, reportDefect: false },
-  );
-}
-
-async function pruneDeletedSandboxEnvironmentIds(
-  environmentIds: ReadonlyArray<EnvironmentId>,
-): Promise<void> {
-  const unique = [...new Set(environmentIds)];
-  if (unique.length === 0) return;
-  setDeletedSandboxOverrides(unique, false);
-  const removeSet = new Set<string>(unique);
-  const saved = savedPreferences().deletedSandboxEnvironmentIds ?? [];
-  if (!saved.some((id) => removeSet.has(id))) return;
-  await runAtomCommand(
-    appAtomRegistry,
-    saveMobilePreferences,
-    {
-      transform: (current) => ({
-        deletedSandboxEnvironmentIds: (current.deletedSandboxEnvironmentIds ?? []).filter(
-          (id) => !removeSet.has(id),
-        ),
-      }),
-    },
-    { label: "sandbox:prune-deleted-environments", reportFailure: false, reportDefect: false },
-  );
-}
-
-export const liveSandboxNamesByEnvironmentIdAtom = Atom.make<ReadonlyMap<EnvironmentId, string>>(
-  new Map(),
-).pipe(Atom.keepAlive, Atom.withLabel("sandbox:live-names"));
-
-export const liveSandboxProfilesByEnvironmentIdAtom = Atom.make<ReadonlyMap<EnvironmentId, string>>(
-  new Map(),
-).pipe(Atom.keepAlive, Atom.withLabel("sandbox:live-profiles"));
-
-export const liveSandboxSleepStatusByEnvironmentIdAtom = Atom.make<
-  ReadonlyMap<EnvironmentId, SandboxEntry["status"]>
->(new Map()).pipe(Atom.keepAlive, Atom.withLabel("sandbox:live-sleep-status"));
-
-export const liveSandboxSleepThreadsByEnvironmentIdAtom = Atom.make<
-  ReadonlyMap<EnvironmentId, ReadonlyMap<string, SandboxSleepThreadSnapshot>>
->(new Map()).pipe(Atom.keepAlive, Atom.withLabel("sandbox:live-sleep-threads"));
-
-function sameSleepThreadsMap(
-  left: ReadonlyMap<EnvironmentId, ReadonlyMap<string, SandboxSleepThreadSnapshot>>,
-  right: ReadonlyMap<EnvironmentId, ReadonlyMap<string, SandboxSleepThreadSnapshot>>,
-): boolean {
-  if (left.size !== right.size) return false;
-  for (const [envId, leftThreads] of left) {
-    const rightThreads = right.get(envId);
-    if (!rightThreads || leftThreads.size !== rightThreads.size) return false;
-    for (const [threadId, leftThread] of leftThreads) {
-      const rightThread = rightThreads.get(threadId);
-      if (
-        !rightThread ||
-        leftThread.status !== rightThread.status ||
-        leftThread.updatedAt !== rightThread.updatedAt
-      ) {
-        return false;
-      }
-    }
-  }
-  return true;
-}
-
-function sameStringMap(
-  left: ReadonlyMap<EnvironmentId, string>,
-  right: ReadonlyMap<EnvironmentId, string>,
-): boolean {
-  if (left.size !== right.size) return false;
-  for (const [key, value] of left) {
-    if (right.get(key) !== value) return false;
-  }
-  return true;
-}
-
-function setLiveSandboxName(environmentId: EnvironmentId, sandboxName: string): void {
-  const current = appAtomRegistry.get(liveSandboxNamesByEnvironmentIdAtom);
-  if (current.get(environmentId) === sandboxName) return;
-  const next = new Map(current);
-  next.set(environmentId, sandboxName);
-  appAtomRegistry.set(liveSandboxNamesByEnvironmentIdAtom, next);
-}
-
-function reconcileSandboxStatus(status: SandboxStatusResult): void {
-  if (!status.available || status.error !== null) return;
-  if (!environmentCatalog.catalogValueAtom) return;
-  const entries = appAtomRegistry.get(environmentCatalog.catalogValueAtom).entries;
-  const sandboxEnvironments = savedPreferences().sandboxEnvironments ?? {};
-  const liveIds = new Set<EnvironmentId>(
-    collectMatchedSandboxEnvironmentIds({ sandboxes: status.sandboxes, catalogEntries: entries }),
-  );
-  const nextLiveNames = new Map<EnvironmentId, string>();
-  const nextLiveProfiles = new Map<EnvironmentId, string>();
-  const nextLiveSleepStatuses = new Map<EnvironmentId, SandboxEntry["status"]>();
-  const nextLiveSleepThreads = new Map<
-    EnvironmentId,
-    ReadonlyMap<string, SandboxSleepThreadSnapshot>
-  >();
-  const recordSandboxEntry = (id: EnvironmentId, sandbox: SandboxEntry) => {
-    liveIds.add(id);
-    nextLiveNames.set(id, sandbox.name);
-    if (sandbox.profile) nextLiveProfiles.set(id, sandbox.profile);
-    nextLiveSleepStatuses.set(id, sandbox.status);
-    if (sandbox.status === "asleep" && sandbox.sleepThreads && sandbox.sleepThreads.length > 0) {
-      nextLiveSleepThreads.set(id, new Map(sandbox.sleepThreads.map((t) => [t.threadId, t])));
-    }
-  };
-  for (const sandbox of status.sandboxes) {
-    if (sandbox.s3EnvironmentId) {
-      const s3EnvId = sandbox.s3EnvironmentId as EnvironmentId;
-      if (entries.get(s3EnvId)?.target._tag !== "PrimaryConnectionTarget") {
-        recordSandboxEntry(s3EnvId, sandbox);
-      }
-    }
-    const id = findSandboxEnvironmentId({ sandbox, entries, sandboxEnvironments });
-    if (id !== null && entries.get(id)?.target._tag !== "PrimaryConnectionTarget") {
-      recordSandboxEntry(id, sandbox);
-    }
-  }
-  for (const [environmentId, entry] of entries) {
-    if (entry.target._tag === "PrimaryConnectionTarget") continue;
-    const matched = findSandboxEntryForEnvironment({
-      environmentId,
-      sandboxes: status.sandboxes,
-      catalogEntries: entries,
-      knownSandboxName: sandboxEnvironments[environmentId],
-    });
-    if (matched) {
-      recordSandboxEntry(environmentId, matched);
-    }
-  }
-  if (!sameStringMap(appAtomRegistry.get(liveSandboxNamesByEnvironmentIdAtom), nextLiveNames)) {
-    appAtomRegistry.set(liveSandboxNamesByEnvironmentIdAtom, nextLiveNames);
-  }
-  if (
-    !sameStringMap(appAtomRegistry.get(liveSandboxProfilesByEnvironmentIdAtom), nextLiveProfiles)
-  ) {
-    appAtomRegistry.set(liveSandboxProfilesByEnvironmentIdAtom, nextLiveProfiles);
-  }
-  if (
-    !sameStringMap(
-      appAtomRegistry.get(liveSandboxSleepStatusByEnvironmentIdAtom),
-      nextLiveSleepStatuses,
-    )
-  ) {
-    appAtomRegistry.set(liveSandboxSleepStatusByEnvironmentIdAtom, nextLiveSleepStatuses);
-  }
-  if (
-    !sameSleepThreadsMap(
-      appAtomRegistry.get(liveSandboxSleepThreadsByEnvironmentIdAtom),
-      nextLiveSleepThreads,
-    )
-  ) {
-    appAtomRegistry.set(liveSandboxSleepThreadsByEnvironmentIdAtom, nextLiveSleepThreads);
-  }
-  const newlyDiscovered = [...nextLiveNames.entries()].filter(
-    ([id, name]) => sandboxEnvironments[id] !== name,
-  );
-  if (newlyDiscovered.length > 0) {
-    void rememberSandboxEnvironments(newlyDiscovered);
-  }
-  const relayEnvironments = relayEnvironmentDiscovery.stateValueAtom
-    ? appAtomRegistry.get(relayEnvironmentDiscovery.stateValueAtom).environments
-    : null;
-  const pruneIds: EnvironmentId[] = [];
-  const recordIds: EnvironmentId[] = [];
-  for (const [environmentId, entry] of entries) {
-    if (entry.target._tag === "PrimaryConnectionTarget") continue;
-    if (liveIds.has(environmentId)) {
-      pruneIds.push(environmentId);
-      continue;
-    }
-    const discovered = relayEnvironments?.get(environmentId);
-    if (discovered?.availability === "online" || discovered?.availability === "checking") {
-      pruneIds.push(environmentId);
-      continue;
-    }
-    if (!isSandboxCatalogEntry(entry) && !(environmentId in sandboxEnvironments)) continue;
-    const presentation = environmentPresentations.presentationAtom
-      ? appAtomRegistry.get(environmentPresentations.presentationAtom(environmentId))
-      : null;
-    if (
-      presentation?.connection.phase !== "connected" &&
-      presentation?.connection.phase !== "connecting"
-    ) {
-      recordIds.push(environmentId);
-    }
-  }
-  void pruneDeletedSandboxEnvironmentIds(pruneIds);
-  // A deleted sandbox never connects: without threads held here it is dropped, and with them it
-  // stays, paused, so its chats remain readable without retrying.
-  const shellHydrated = (id: EnvironmentId) =>
-    typeof environmentShell.stateAtom !== "function" ||
-    !AsyncResult.isInitial(appAtomRegistry.get(environmentShell.stateAtom(id)));
-  const forgettableIds = recordIds.filter(
-    (id) => entries.get(id)?.enabled !== true || (shellHydrated(id) && localThreadCount(id) === 0),
-  );
-  const retainedIds = recordIds.filter((id) => !forgettableIds.includes(id));
-  void forgetDeletedSandboxEnvironments(forgettableIds);
-  void recordDeletedSandboxEnvironmentIds(retainedIds).then(() => {
-    if (retainedIds.length > 0) pruneSandboxConnectionsNow();
-  });
+  const authority = authorityForHost(hostEnvironmentId);
+  if (authority === null) return;
+  sandboxRuntime.reconcileStatus(authority, status);
 }
 
 async function controlPlaneForRequest(): Promise<SandboxControlPlane | undefined> {
@@ -443,7 +265,7 @@ async function controlPlaneForRequest(): Promise<SandboxControlPlane | undefined
 
 export const sandboxEnvironment = createSandboxEnvironmentAtoms(connectionAtomRuntime, {
   controlPlane: controlPlaneForRequest,
-  onStatus: reconcileSandboxStatus,
+  onStatus: (result, hostEnvironmentId) => reconcileSandboxStatus(result, hostEnvironmentId),
 });
 
 // Direct mode: with a control plane set, this device asks it itself (the same requests an S3
@@ -473,176 +295,34 @@ async function requireControlPlane(): Promise<SandboxControlPlane> {
   return controlPlane;
 }
 
-const isSandboxOperationError = Schema.is(SandboxOperationError);
+const directControlPlane = createDirectControlPlaneAtoms({
+  registry: appAtomRegistry,
+  hostAtoms: sandboxEnvironment,
+  urlAtom: controlPlaneUrlAtom,
+  signedInAtom: controlPlaneSignedInAtom,
+  requireControlPlane,
+  fetch: controlPlaneFetch,
+  readCurrentOwner: async (url) => {
+    const signIn = await controlPlaneSignIns.state(url).catch(() => null);
+    return signIn?.person?.trim() || signIn?.email?.trim() || null;
+  },
+  onStatus: (result) => reconcileSandboxStatus(result, CONTROL_PLANE_SANDBOX_HOST),
+  labelPrefix: "sandbox",
+});
 
-const toSandboxOperationError = (cause: unknown) =>
-  isSandboxOperationError(cause)
-    ? cause
-    : new SandboxOperationError({
-        message: cause instanceof Error ? cause.message : String(cause),
-      });
-
-/** A control plane operation as an Effect; interrupting it aborts its request. */
-const viaControlPlane = <A>(
-  run: (controlPlane: SandboxControlPlane, signal: AbortSignal) => Promise<A>,
-) =>
-  Effect.tryPromise({
-    try: async (signal) => run(await requireControlPlane(), signal),
-    catch: toSandboxOperationError,
-  });
-
-const directStatusRevisionAtom = Atom.make(0).pipe(
-  Atom.keepAlive,
-  Atom.withLabel("sandbox:direct-status-revision"),
-);
-
-function invalidateDirectSandboxStatus(): void {
-  appAtomRegistry.update(directStatusRevisionAtom, (revision) => revision + 1);
-}
-
-const directSandboxStatusAtom = Atom.make((get) => {
-  get(directStatusRevisionAtom);
-  get(controlPlaneUrlAtom);
-  return viaControlPlane(async (controlPlane) => {
-    const [statusResult, signIn] = await Promise.all([
-      ControlPlaneSandboxes.status(controlPlane, { fetch: controlPlaneFetch }),
-      controlPlaneSignIns.state(controlPlane.url).catch(() => null),
-    ]);
-    const currentOwner = signIn?.person?.trim() || signIn?.email?.trim() || null;
-    return currentOwner ? { ...statusResult, currentOwner } : statusResult;
-  }).pipe(Effect.tap((result) => Effect.sync(() => reconcileSandboxStatus(result))));
-}).pipe(Atom.setIdleTTL(2 * 60_000), Atom.withLabel("sandbox:direct-status"));
-
-const directProfileSettingsAtom = Atom.family((profile: string) =>
-  Atom.make((get) => {
-    get(directStatusRevisionAtom);
-    get(controlPlaneUrlAtom);
-    return viaControlPlane((controlPlane) =>
-      ControlPlaneSandboxes.profileSettings(controlPlane, profile, { fetch: controlPlaneFetch }),
-    );
-  }).pipe(Atom.setIdleTTL(60_000), Atom.withLabel("sandbox:direct-profile-settings")),
-);
-
-const directTeamAtom = Atom.make((get) => {
-  get(directStatusRevisionAtom);
-  get(controlPlaneUrlAtom);
-  return viaControlPlane((controlPlane) =>
-    ControlPlaneSandboxes.team(controlPlane, { fetch: controlPlaneFetch }),
-  );
-}).pipe(Atom.setIdleTTL(60_000), Atom.withLabel("sandbox:direct-team"));
+const invalidateDirectSandboxStatus = directControlPlane.invalidateDirectStatus;
 
 /** The sandboxes and profiles a host lists: the control plane's own in direct mode. */
-export function sandboxStatusAtom(
-  hostEnvironmentId: EnvironmentId,
-  input: SandboxStatusInput = {},
-): Atom.Atom<AsyncResult.AsyncResult<SandboxStatusResult, unknown>> {
-  return isControlPlaneSandboxHost(hostEnvironmentId)
-    ? directSandboxStatusAtom
-    : sandboxEnvironment.status({ environmentId: hostEnvironmentId, input });
-}
+export const sandboxStatusAtom = directControlPlane.statusAtom;
 
 /** A profile's settings, as the control plane keeps them, through a host or directly. */
-export function sandboxProfileSettingsAtom(
-  hostEnvironmentId: EnvironmentId,
-  profile: string,
-): Atom.Atom<AsyncResult.AsyncResult<SandboxProfileSettingsResult, unknown>> {
-  return isControlPlaneSandboxHost(hostEnvironmentId)
-    ? directProfileSettingsAtom(profile)
-    : sandboxEnvironment.profileSettings({ environmentId: hostEnvironmentId, input: { profile } });
-}
+export const sandboxProfileSettingsAtom = directControlPlane.profileSettingsAtom;
 
 /** Who may sign in to the control plane, through a host or directly. */
-export function sandboxTeamAtom(
-  hostEnvironmentId: EnvironmentId,
-): Atom.Atom<AsyncResult.AsyncResult<SandboxTeamResult, unknown>> {
-  return isControlPlaneSandboxHost(hostEnvironmentId)
-    ? directTeamAtom
-    : sandboxEnvironment.team({ environmentId: hostEnvironmentId, input: {} });
-}
-
-type SandboxHostTarget<Input> = {
-  readonly environmentId: EnvironmentId;
-  readonly input: Input;
-};
-
-/**
- * A sandbox command that goes to the control plane in direct mode, and to the host's server
- * otherwise; `permissionAtom` is the signed-in state in direct mode.
- */
-function sandboxHostCommand<Input, A, E>(
-  hostCommand: AtomCommand<SandboxHostTarget<Input>, A, E> & {
-    readonly permissionAtom: (environmentId: EnvironmentId | null) => Atom.Atom<boolean>;
-  },
-  direct: (controlPlane: SandboxControlPlane, input: Input, signal: AbortSignal) => Promise<A>,
-) {
-  return {
-    label: hostCommand.label,
-    run: (registry: AtomRegistry.AtomRegistry, target: SandboxHostTarget<Input>) =>
-      isControlPlaneSandboxHost(target.environmentId)
-        ? viaControlPlane((controlPlane, signal) =>
-            direct(controlPlane, target.input, signal),
-          ).pipe(Effect.tap(() => Effect.sync(invalidateDirectSandboxStatus)))
-        : hostCommand.run(registry, target),
-    permissionAtom: (environmentId: EnvironmentId | null) =>
-      isControlPlaneSandboxHost(environmentId)
-        ? controlPlaneSignedInAtom
-        : hostCommand.permissionAtom(environmentId),
-  } satisfies AtomCommand<SandboxHostTarget<Input>, A, E | SandboxOperationError> & {
-    readonly permissionAtom: (environmentId: EnvironmentId | null) => Atom.Atom<boolean>;
-  };
-}
+export const sandboxTeamAtom = directControlPlane.teamAtom;
 
 /** What can be done to sandboxes through a host, or the control plane in direct mode. */
-export const sandboxHostCommands = {
-  sleep: sandboxHostCommand<SandboxSleepInput, SandboxActionResult, unknown>(
-    sandboxEnvironment.sleep,
-    (controlPlane, input, signal) =>
-      ControlPlaneSandboxes.sleep(controlPlane, input.name, {
-        ...(input.profile ? { profile: input.profile } : {}),
-        fetch: controlPlaneFetch,
-        signal,
-      }),
-  ),
-  remove: sandboxHostCommand<SandboxRemoveInput, SandboxActionResult, unknown>(
-    sandboxEnvironment.remove,
-    (controlPlane, input, signal) =>
-      // Only after the person said yes: the control plane cannot ask.
-      ControlPlaneSandboxes.remove(controlPlane, input.name, input.force ?? true, {
-        ...(input.profile ? { profile: input.profile } : {}),
-        fetch: controlPlaneFetch,
-        signal,
-      }),
-  ),
-  setProfileSetting: sandboxHostCommand<
-    SandboxSetProfileSettingInput,
-    SandboxActionResult,
-    unknown
-  >(sandboxEnvironment.setProfileSetting, (controlPlane, input) =>
-    ControlPlaneSandboxes.setProfileSetting(controlPlane, input, { fetch: controlPlaneFetch }),
-  ),
-  createProfile: sandboxHostCommand<SandboxCreateProfileInput, SandboxActionResult, unknown>(
-    sandboxEnvironment.createProfile,
-    (controlPlane, input) =>
-      ControlPlaneSandboxes.createProfile(controlPlane, input, { fetch: controlPlaneFetch }),
-  ),
-  removeProfile: sandboxHostCommand<SandboxRemoveProfileInput, SandboxActionResult, unknown>(
-    sandboxEnvironment.removeProfile,
-    (controlPlane, input) =>
-      ControlPlaneSandboxes.removeProfile(controlPlane, input.name, { fetch: controlPlaneFetch }),
-  ),
-  addTeamMember: sandboxHostCommand<SandboxAddTeamMemberInput, SandboxActionResult, unknown>(
-    sandboxEnvironment.addTeamMember,
-    (controlPlane, input) =>
-      ControlPlaneSandboxes.addTeamMember(controlPlane, input, { fetch: controlPlaneFetch }),
-  ),
-  removeTeamMember: sandboxHostCommand<SandboxRemoveTeamMemberInput, SandboxActionResult, unknown>(
-    sandboxEnvironment.removeTeamMember,
-    (controlPlane, input) =>
-      ControlPlaneSandboxes.removeTeamMember(controlPlane, input.email, {
-        fetch: controlPlaneFetch,
-      }),
-  ),
-};
+export const sandboxHostCommands = directControlPlane.commands;
 
 /**
  * Of these environments, in the order they are tried as hosts, the leading ones whose server
@@ -664,11 +344,7 @@ export const failedSandboxHostsAtom = Atom.family((orderedEnvironmentIds: string
 );
 
 export function invalidateSandboxStatus(environmentId: EnvironmentId, forceRefresh = false): void {
-  if (isControlPlaneSandboxHost(environmentId)) {
-    invalidateDirectSandboxStatus();
-    return;
-  }
-  sandboxEnvironment.invalidateStatus(appAtomRegistry, environmentId, forceRefresh);
+  directControlPlane.invalidateStatus(environmentId, forceRefresh);
 }
 
 class SandboxCancelled extends Schema.TaggedError<SandboxCancelled>()("SandboxCancelled", {}) {}
@@ -678,34 +354,8 @@ function throwIfAborted(signal: AbortSignal | undefined): void {
   if (signal?.aborted) throw new SandboxCancelled({});
 }
 
-async function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
-  if (!signal) return promise;
-  throwIfAborted(signal);
-  return Promise.race([
-    promise,
-    new Promise<never>((_resolve, reject) => {
-      const onAbort = () => reject(new SandboxCancelled({}));
-      signal.addEventListener("abort", onAbort, { once: true });
-      void promise.finally(() => signal.removeEventListener("abort", onAbort)).catch(() => {});
-    }),
-  ]);
-}
-
-function waitForAtom(atom: Atom.Atom<boolean>, timeoutMs: number): Promise<boolean> {
-  if (appAtomRegistry.get(atom)) return Promise.resolve(true);
-  return new Promise((resolve) => {
-    let unsubscribe: (() => void) | null = null;
-    const finish = (value: boolean) => {
-      clearTimeout(timeout);
-      unsubscribe?.();
-      resolve(value);
-    };
-    const timeout = setTimeout(() => finish(false), timeoutMs);
-    unsubscribe = appAtomRegistry.subscribe(atom, (value) => {
-      if (value) finish(true);
-    });
-    if (appAtomRegistry.get(atom)) finish(true);
-  });
+function abortWithCancel<T>(promise: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
+  return raceWithAbort(promise, signal, () => new SandboxCancelled({}));
 }
 
 function commandFailureMessage(
@@ -803,7 +453,7 @@ async function ensureDirectly(input: {
 }): Promise<SandboxEnsureEvent & { readonly connection: SandboxConnectionInfo }> {
   const controlPlane = await requireControlPlane();
   try {
-    return await raceWithAbort(
+    return await abortWithCancel(
       ControlPlaneSandboxes.ensure(controlPlane, input.rpcInput, {
         fetch: controlPlaneFetch,
         onEvent: (event) => input.onEvent?.(event),
@@ -828,95 +478,11 @@ function environmentIsLive(environmentId: EnvironmentId): boolean {
   );
 }
 
-function normalizeWorkspaceRoot(path: string): string {
-  return path.replace(/\/+$/, "") || "/";
-}
-
-function projectTitleFromWorkdir(workdir: string, sandboxName: string): string {
-  const segment = workdir.replace(/\/+$/, "").split("/").findLast(Boolean);
-  return !segment || segment === "work" ? sandboxName : segment;
-}
-
-async function rememberSandboxEnvironments(
-  entries: ReadonlyArray<readonly [EnvironmentId, string]>,
-): Promise<void> {
-  const saved = savedPreferences().sandboxEnvironments ?? {};
-  const missing = entries.filter(
-    ([environmentId, sandboxName]) => saved[environmentId] !== sandboxName,
-  );
-  if (missing.length === 0) return;
-  await runAtomCommand(
-    appAtomRegistry,
-    saveMobilePreferences,
-    {
-      transform: (current) => ({
-        sandboxEnvironments: {
-          ...current.sandboxEnvironments,
-          ...Object.fromEntries(missing),
-        },
-      }),
-    },
-    { label: "sandbox:remember-environment", reportFailure: false, reportDefect: false },
-  );
-}
-
-async function rememberSandboxEnvironment(
-  environmentId: EnvironmentId,
-  sandboxName: string,
-): Promise<void> {
-  await rememberSandboxEnvironments([[environmentId, sandboxName]]);
-}
-
-async function reconnectExistingCatalogEntry(input: {
-  readonly environmentId: EnvironmentId;
-  readonly existingEntry: ConnectionCatalogEntry;
-  readonly labelPrefix: string;
-  readonly retryErrorMessage: string;
-  readonly signal?: AbortSignal | undefined;
-}): Promise<void> {
-  if (!input.existingEntry.enabled) {
-    const enabled = await raceWithAbort(
-      runAtomCommand(
-        appAtomRegistry,
-        environmentCatalog.setEnabled,
-        { environmentId: input.environmentId, enabled: true },
-        { label: `${input.labelPrefix}:enable`, reportFailure: false, reportDefect: true },
-      ),
-      input.signal,
-    );
-    if (enabled._tag !== "Success") {
-      if (isAtomCommandInterrupted(enabled) || input.signal?.aborted) {
-        throw new SandboxCancelled({});
-      }
-      throw new Error(commandFailureMessage(enabled, input.retryErrorMessage, await getMessages()));
-    }
-    return;
-  }
-  const presentation = environmentPresentations.presentationAtom
-    ? appAtomRegistry.get(environmentPresentations.presentationAtom(input.environmentId))
-    : null;
-  if (presentation?.connection.phase !== "connected") {
-    const retried = await raceWithAbort(
-      runAtomCommand(appAtomRegistry, environmentCatalog.retryNow, input.environmentId, {
-        label: `${input.labelPrefix}:retry`,
-        reportFailure: false,
-        reportDefect: true,
-      }),
-      input.signal,
-    );
-    if (retried._tag !== "Success") {
-      if (isAtomCommandInterrupted(retried) || input.signal?.aborted) {
-        throw new SandboxCancelled({});
-      }
-      throw new Error(commandFailureMessage(retried, input.retryErrorMessage, await getMessages()));
-    }
-  }
-}
-
-async function ensureRelayCatalogConnection(input: {
+async function connectRelayViaRuntime(input: {
   readonly environmentId: EnvironmentId;
   readonly targetEnvironmentId?: EnvironmentId;
   readonly sandboxName: string;
+  readonly sandbox?: SandboxCatalogMetadata;
   readonly labelPrefix: string;
   readonly registerErrorMessage: string;
   readonly retryErrorMessage: string;
@@ -925,51 +491,46 @@ async function ensureRelayCatalogConnection(input: {
   const existingEntry = appAtomRegistry
     .get(environmentCatalog.catalogValueAtom)
     .entries.get(input.environmentId);
-  if (!existingEntry) {
-    const registered = await raceWithAbort(
-      runAtomCommand(
-        appAtomRegistry,
-        environmentCatalog.register,
-        new RelayConnectionRegistration({
-          target: new RelayConnectionTarget({
-            environmentId: input.targetEnvironmentId ?? input.environmentId,
-            label: input.sandboxName,
-          }),
-        }),
-        { label: `${input.labelPrefix}:register-relay`, reportFailure: false, reportDefect: true },
-      ),
-      input.signal,
-    );
-    if (registered._tag !== "Success") {
-      if (isAtomCommandInterrupted(registered) || input.signal?.aborted) {
-        throw new SandboxCancelled({});
-      }
-      throw new Error(
-        commandFailureMessage(registered, input.registerErrorMessage, await getMessages()),
-      );
+  const result = await abortWithCancel(
+    ensureRelayCatalogConnection({
+      registry: appAtomRegistry,
+      catalogValueAtom: environmentCatalog.catalogValueAtom,
+      presentationsAtom: environmentPresentations.presentationsAtom,
+      register: environmentCatalog.register,
+      setEnabled: environmentCatalog.setEnabled,
+      retryNow: environmentCatalog.retryNow,
+      setSandboxMetadata: persistSandboxMetadata,
+      environmentId: input.environmentId,
+      targetEnvironmentId: input.targetEnvironmentId,
+      sandboxName: input.sandboxName,
+      sandbox: input.sandbox,
+      labelPrefix: input.labelPrefix,
+      signal: input.signal,
+    }),
+    input.signal,
+  );
+  if (result && result._tag !== "Success") {
+    if (isAtomCommandInterrupted(result) || input.signal?.aborted) {
+      throw new SandboxCancelled({});
     }
-    return;
+    throw new Error(
+      commandFailureMessage(
+        result,
+        existingEntry ? input.retryErrorMessage : input.registerErrorMessage,
+        await getMessages(),
+      ),
+    );
   }
-  await reconnectExistingCatalogEntry({
-    environmentId: input.environmentId,
-    existingEntry,
-    labelPrefix: input.labelPrefix,
-    retryErrorMessage: input.retryErrorMessage,
-    signal: input.signal,
-  });
 }
-
-const inFlightSandboxWakes = new Map<string, Promise<void>>();
 
 function collectNonSandboxConnectedConfigs(excludeEnvironmentId: EnvironmentId) {
   const entries = appAtomRegistry.get(environmentCatalog.catalogValueAtom).entries;
-  const sandboxEnvironments = savedPreferences().sandboxEnvironments ?? {};
   const configs: Array<
     NonNullable<Atom.Type<ReturnType<typeof serverEnvironment.configValueAtom>>>
   > = [];
   for (const [envId, entry] of entries) {
     if (envId === excludeEnvironmentId) continue;
-    if (isSandboxCatalogEntry(entry) || envId in sandboxEnvironments) continue;
+    if (isSandboxCatalogEntry(entry)) continue;
     const presentation = appAtomRegistry.get(environmentPresentations.presentationAtom(envId));
     if (presentation?.connection.phase !== "connected") continue;
     const config = appAtomRegistry.get(serverEnvironment.configValueAtom(envId));
@@ -1003,7 +564,7 @@ async function syncInheritedSandboxSettings(input: {
   if (!appAtomRegistry.get(serverEnvironment.updateSettings.permissionAtom(sandboxEnvironmentId))) {
     return;
   }
-  const result = await raceWithAbort(
+  const result = await abortWithCancel(
     runAtomCommand(
       appAtomRegistry,
       serverEnvironment.updateSettings,
@@ -1022,6 +583,7 @@ async function runWakeExistingSandboxEnvironment(input: {
   readonly sandboxName: string;
   readonly sandboxProfile?: string | null | undefined;
   readonly sandboxEnvironmentId: EnvironmentId;
+  readonly signal?: AbortSignal;
 }): Promise<void> {
   const ready = await streamSandboxEnsure({
     environmentId: input.hostEnvironmentId,
@@ -1030,17 +592,27 @@ async function runWakeExistingSandboxEnvironment(input: {
       name: input.sandboxName,
       ...(input.sandboxProfile ? { profile: input.sandboxProfile } : {}),
     },
+    ...(input.signal ? { signal: input.signal } : {}),
   });
   const sandboxName = ready.sandboxName ?? input.sandboxName;
   const m = await getMessages();
+  const authority = authorityForHost(input.hostEnvironmentId);
+  const wakeMetadata: SandboxCatalogMetadata = {
+    ...(authority ? { authority } : {}),
+    sandboxName,
+    ...(input.sandboxProfile ? { profile: input.sandboxProfile } : {}),
+    workspaceRoot: ready.connection.sandboxWorkdir,
+    lifecycle: "awake",
+  };
 
   let didRelayWake = false;
   if (ready.connection.kind === "relay") {
-    await ensureRelayCatalogConnection({
+    await connectRelayViaRuntime({
       environmentId: input.sandboxEnvironmentId,
       targetEnvironmentId:
         (ready.connection.environmentId as EnvironmentId) ?? input.sandboxEnvironmentId,
       sandboxName,
+      sandbox: wakeMetadata,
       labelPrefix: "sandbox:wake",
       registerErrorMessage: m(
         msg`Could not connect to the sandbox through ${{ connect: "S3 Connect" }}.`,
@@ -1077,35 +649,43 @@ async function runWakeExistingSandboxEnvironment(input: {
         m(msg("This sandbox is reachable only over SSH, which needs the desktop app.")),
       );
     }
-    await reconnectExistingCatalogEntry({
-      environmentId: input.sandboxEnvironmentId,
-      existingEntry,
-      labelPrefix: "sandbox:wake",
-      retryErrorMessage: m(msg("Could not start or connect to the sandbox.")),
-    });
+    const retried = await abortWithCancel(
+      reconnectCatalogEntry({
+        registry: appAtomRegistry,
+        entry: existingEntry,
+        presentationsAtom: environmentPresentations.presentationsAtom,
+        setEnabled: environmentCatalog.setEnabled,
+        retryNow: environmentCatalog.retryNow,
+        environmentId: input.sandboxEnvironmentId,
+        labelPrefix: "sandbox:wake",
+        signal: input.signal,
+      }),
+      input.signal,
+    );
+    if (retried && retried._tag !== "Success") {
+      if (isAtomCommandInterrupted(retried) || input.signal?.aborted) {
+        throw new SandboxCancelled({});
+      }
+      throw new Error(
+        commandFailureMessage(retried, m(msg("Could not start or connect to the sandbox.")), m),
+      );
+    }
   }
 
-  setDeletedSandboxOverrides([input.sandboxEnvironmentId], false);
-  setLiveSandboxName(input.sandboxEnvironmentId, sandboxName);
-
-  const readyAtom = Atom.make((get) => {
-    const presentation = environmentPresentations.presentationAtom
-      ? get(environmentPresentations.presentationAtom(input.sandboxEnvironmentId))
-      : null;
-    return (
-      presentation?.connection.phase === "connected" &&
-      get(environmentShell.statusAtom(input.sandboxEnvironmentId)) === "live" &&
-      Option.isSome(get(environmentShell.stateValueAtom(input.sandboxEnvironmentId)).snapshot) &&
-      get(serverEnvironment.configValueAtom(input.sandboxEnvironmentId)) !== null &&
-      sessionHasScope(
-        get(environmentSession.sessionStateAtom(input.sandboxEnvironmentId)),
-        AuthOrchestrationOperateScope,
-      )
-    );
+  const readyAtom = createSandboxReadyAtom({
+    environmentId: input.sandboxEnvironmentId,
+    presentationsAtom: environmentPresentations.presentationsAtom,
+    requireConnectedPhase: true,
+    shellStatusAtom: environmentShell.statusAtom(input.sandboxEnvironmentId),
+    shellStateValueAtom: environmentShell.stateValueAtom(input.sandboxEnvironmentId),
+    serverConfigValueAtom: serverEnvironment.configValueAtom(input.sandboxEnvironmentId),
+    sessionStateAtom: environmentSession.sessionStateAtom(input.sandboxEnvironmentId),
+    sessionHasScope,
+    operateScope: AuthOrchestrationOperateScope,
   });
   const [, readyOk] = await Promise.all([
-    rememberSandboxEnvironment(input.sandboxEnvironmentId, sandboxName),
-    waitForAtom(readyAtom, SANDBOX_ENV_READY_TIMEOUT_MS),
+    sandboxRuntime.recordSandboxMetadata(input.sandboxEnvironmentId, sandboxName, wakeMetadata),
+    waitForBooleanAtom(appAtomRegistry, readyAtom, SANDBOX_ENV_READY_TIMEOUT_MS, input.signal),
   ]);
   if (!readyOk) {
     throw new Error(
@@ -1140,16 +720,11 @@ export async function wakeExistingSandboxEnvironment(input: {
   readonly sandboxProfile?: string | null | undefined;
   readonly sandboxEnvironmentId: EnvironmentId;
 }): Promise<void> {
-  const wakeKey = `${input.hostEnvironmentId}:${input.sandboxName}`;
-  const existing = inFlightSandboxWakes.get(wakeKey);
-  if (existing) return existing;
-  const wake = runWakeExistingSandboxEnvironment(input).finally(() => {
-    if (inFlightSandboxWakes.get(wakeKey) === wake) {
-      inFlightSandboxWakes.delete(wakeKey);
-    }
+  await sandboxRuntime.runSingleFlightWake({
+    environmentId: input.sandboxEnvironmentId,
+    sandboxName: input.sandboxName,
+    run: ({ signal }) => runWakeExistingSandboxEnvironment({ ...input, signal }),
   });
-  inFlightSandboxWakes.set(wakeKey, wake);
-  return wake;
 }
 
 /** Remembers the profile a project's last new sandbox used, so the next one offers it first. */
@@ -1180,7 +755,8 @@ export interface PreparedSandboxWorkspace {
 async function connectAndPrepareSandboxEnvironment(input: {
   readonly connection: SandboxConnectionInfo;
   readonly sandboxName: string;
-  readonly sourceEnvironmentId?: EnvironmentId | null | undefined;
+  readonly hostEnvironmentId?: EnvironmentId | null;
+  readonly profile?: string | null;
   readonly signal?: AbortSignal;
   readonly onStage?: (message: string) => void;
 }): Promise<PreparedSandboxWorkspace> {
@@ -1189,6 +765,15 @@ async function connectAndPrepareSandboxEnvironment(input: {
   const m = await getMessages();
   input.onStage?.(m(msg`Connecting to ${{ sandbox: sandboxDisplayName(sandboxName) }}…`));
 
+  const connectAuthority = authorityForHost(input.hostEnvironmentId ?? null);
+  const connectProfile = input.profile?.trim() || undefined;
+  const connectMetadata: SandboxCatalogMetadata = {
+    ...(connectAuthority ? { authority: connectAuthority } : {}),
+    sandboxName,
+    ...(connectProfile ? { profile: connectProfile } : {}),
+    workspaceRoot: connection.sandboxWorkdir,
+    lifecycle: "awake",
+  };
   const entries = appAtomRegistry.get(environmentCatalog.catalogValueAtom).entries;
   let environmentId = findCatalogEnvironmentForSandboxConnection({
     connection,
@@ -1201,9 +786,10 @@ async function connectAndPrepareSandboxEnvironment(input: {
     if (connection.kind === "relay") {
       // Made by a control plane and linked to this S3 account: reached through S3 Connect.
       const targetEnvironmentId = connection.environmentId as EnvironmentId;
-      await ensureRelayCatalogConnection({
+      await connectRelayViaRuntime({
         environmentId: targetEnvironmentId,
         sandboxName,
+        sandbox: connectMetadata,
         labelPrefix: "sandbox:connect-relay",
         registerErrorMessage: m(
           msg`Could not connect to the sandbox through ${{ connect: "S3 Connect" }}.`,
@@ -1214,7 +800,7 @@ async function connectAndPrepareSandboxEnvironment(input: {
       environmentId = targetEnvironmentId;
       didRelayConnect = true;
     } else if (connection.kind === "pairing") {
-      const paired = await raceWithAbort(
+      const paired = await abortWithCancel(
         runAtomCommand(
           appAtomRegistry,
           connectPairingUrl,
@@ -1242,19 +828,29 @@ async function connectAndPrepareSandboxEnvironment(input: {
   const connectedEnvironmentId = environmentId;
   throwIfAborted(signal);
 
-  const readyAtom = Atom.make(
-    (get) =>
-      get(environmentShell.statusAtom(connectedEnvironmentId)) === "live" &&
-      Option.isSome(get(environmentShell.stateValueAtom(connectedEnvironmentId)).snapshot) &&
-      get(serverEnvironment.configValueAtom(connectedEnvironmentId)) !== null &&
-      sessionHasScope(
-        get(environmentSession.sessionStateAtom(connectedEnvironmentId)),
-        AuthOrchestrationOperateScope,
-      ),
-  );
+  const readyAtom = createSandboxReadyAtom({
+    environmentId: connectedEnvironmentId,
+    shellStatusAtom: environmentShell.statusAtom(connectedEnvironmentId),
+    shellStateValueAtom: environmentShell.stateValueAtom(connectedEnvironmentId),
+    serverConfigValueAtom: serverEnvironment.configValueAtom(connectedEnvironmentId),
+    sessionStateAtom: environmentSession.sessionStateAtom(connectedEnvironmentId),
+    sessionHasScope,
+    operateScope: AuthOrchestrationOperateScope,
+  });
   const [, readyOk] = await Promise.all([
-    raceWithAbort(rememberSandboxEnvironment(connectedEnvironmentId, sandboxName), signal),
-    raceWithAbort(waitForAtom(readyAtom, SANDBOX_ENV_READY_TIMEOUT_MS), signal),
+    abortWithCancel(
+      sandboxRuntime.recordSandboxMetadata(connectedEnvironmentId, sandboxName, {
+        ...(connectAuthority ? { authority: connectAuthority } : {}),
+        ...(connectProfile ? { profile: connectProfile } : {}),
+        workspaceRoot: connection.sandboxWorkdir,
+        lifecycle: "awake",
+      }),
+      signal,
+    ),
+    abortWithCancel(
+      waitForBooleanAtom(appAtomRegistry, readyAtom, SANDBOX_ENV_READY_TIMEOUT_MS, signal),
+      signal,
+    ),
   ]);
   if (!readyOk) {
     throw new Error(
@@ -1272,7 +868,7 @@ async function connectAndPrepareSandboxEnvironment(input: {
   }
 
   await syncInheritedSandboxSettings({
-    sourceEnvironmentId: input.sourceEnvironmentId,
+    sourceEnvironmentId: input.hostEnvironmentId,
     sandboxEnvironmentId: connectedEnvironmentId,
     signal,
   });
@@ -1293,7 +889,7 @@ async function connectAndPrepareSandboxEnvironment(input: {
   if (existing) return { environmentId: connectedEnvironmentId, project: existing, sandboxName };
 
   const projectId = ProjectId.make(uuidv4());
-  const created = await raceWithAbort(
+  const created = await abortWithCancel(
     runAtomCommand(
       appAtomRegistry,
       projectEnvironment.create,
@@ -1321,7 +917,7 @@ async function connectAndPrepareSandboxEnvironment(input: {
       commandFailureMessage(created, m(msg("Could not open the workspace inside the sandbox.")), m),
     );
   }
-  const project = await raceWithAbort(
+  const project = await abortWithCancel(
     waitForProject(
       { environmentId: connectedEnvironmentId, projectId },
       SANDBOX_PROJECT_WAIT_TIMEOUT_MS,
@@ -1351,32 +947,30 @@ export function findLiveSandboxWorkspace(
   return project ? { environmentId, project, sandboxName: sandbox.name } : null;
 }
 
-/** The saved environment that reaches a sandbox: the one remembered for it, else one that matches. */
 export function findSandboxEnvironmentId(input: {
-  readonly sandbox: Pick<SandboxEntry, "name" | "sshHost" | "s3EnvironmentId"> & {
+  readonly sandbox: Pick<SandboxEntry, "name" | "sshHost" | "environmentId" | "s3EnvironmentId"> & {
     readonly profile?: string | null | undefined;
   };
   readonly entries: ReadonlyMap<EnvironmentId, ConnectionCatalogEntry>;
-  readonly sandboxEnvironments: Readonly<Record<string, string>>;
 }): EnvironmentId | null {
-  const remembered = Object.entries(input.sandboxEnvironments).find(
-    ([environmentId, name]) =>
-      name === input.sandbox.name && input.entries.has(environmentId as EnvironmentId),
-  );
-  return remembered
-    ? (remembered[0] as EnvironmentId)
-    : matchSandboxConnectedEnvironment(input.sandbox, input.entries);
+  const canonicalId = sandboxCanonicalEnvironmentId(input.sandbox);
+  if (canonicalId !== null) {
+    const entry = input.entries.get(canonicalId);
+    if (entry && entry.target._tag !== "PrimaryConnectionTarget") {
+      return canonicalId;
+    }
+  }
+  return matchSandboxConnectedEnvironment(input.sandbox, input.entries);
 }
 
 function sandboxConnectedEnvironmentId(
-  sandbox: Pick<SandboxEntry, "name" | "sshHost" | "s3EnvironmentId"> & {
+  sandbox: Pick<SandboxEntry, "name" | "sshHost" | "environmentId" | "s3EnvironmentId"> & {
     readonly profile?: string | null | undefined;
   },
 ): EnvironmentId | null {
   return findSandboxEnvironmentId({
     sandbox,
     entries: appAtomRegistry.get(environmentCatalog.catalogValueAtom).entries,
-    sandboxEnvironments: savedPreferences().sandboxEnvironments ?? {},
   });
 }
 
@@ -1424,7 +1018,8 @@ export async function openSandbox(input: {
     const prepared = await connectAndPrepareSandboxEnvironment({
       connection: ready.connection,
       sandboxName: ready.sandboxName ?? name ?? m(msg("sandbox")),
-      sourceEnvironmentId: input.hostEnvironmentId,
+      hostEnvironmentId: input.hostEnvironmentId,
+      profile: ready.profile ?? input.rpcInput.profile ?? null,
       signal: operation.signal,
       onStage: operation.stage,
     });
@@ -1436,7 +1031,15 @@ export async function openSandbox(input: {
         return matchSandboxModel(providers, driver, selection) !== null;
       });
       if (
-        !(await raceWithAbort(waitForAtom(ready, SANDBOX_ENV_READY_TIMEOUT_MS), operation.signal))
+        !(await abortWithCancel(
+          waitForBooleanAtom(
+            appAtomRegistry,
+            ready,
+            SANDBOX_ENV_READY_TIMEOUT_MS,
+            operation.signal,
+          ),
+          operation.signal,
+        ))
       ) {
         throw new Error(m(msg`Provider for ${{ model: selection.model }} is unavailable.`));
       }
@@ -1481,7 +1084,8 @@ export async function connectAllSandboxes(input: {
         await connectAndPrepareSandboxEnvironment({
           connection: ready.connection,
           sandboxName: sandbox.name,
-          sourceEnvironmentId: input.hostEnvironmentId,
+          hostEnvironmentId: input.hostEnvironmentId,
+          profile: ready.profile ?? sandbox.profile ?? null,
           signal: operation.signal,
         });
         operation.log(m(msg`[${{ sandbox: sandboxDisplayName(sandbox.name) }}] Connected`));
@@ -1507,25 +1111,7 @@ export async function connectAllSandboxes(input: {
   );
 }
 
-export const isDeletedSandboxEnvironmentAtom = Atom.family((environmentId: EnvironmentId) =>
-  Atom.make((get): boolean => {
-    const entry = get(environmentCatalog.catalogValueAtom).entries.get(environmentId);
-    if (!entry || entry.target._tag === "PrimaryConnectionTarget") return false;
-    const presentation = get(environmentPresentations.presentationAtom(environmentId));
-    if (presentation?.connection.phase === "connected") return false;
-    const prefsResult = get(mobilePreferencesAtom);
-    const prefs = AsyncResult.isSuccess(prefsResult) ? prefsResult.value : {};
-    if (!isSandboxCatalogEntry(entry) && !(environmentId in (prefs.sandboxEnvironments ?? {}))) {
-      return false;
-    }
-    if (isSandboxDeletedErrorMessage(presentation?.connection.error)) {
-      return true;
-    }
-    const override = get(deletedSandboxOverridesAtom).get(environmentId);
-    if (override !== undefined) return override;
-    return (prefs.deletedSandboxEnvironmentIds ?? []).includes(environmentId);
-  }).pipe(Atom.withLabel(`sandbox:is-deleted:${environmentId}`)),
-);
+export const isDeletedSandboxEnvironmentAtom = sandboxRuntime.isDeletedSandboxEnvironmentAtom;
 
 const NOT_DELETED_SANDBOX_ATOM = Atom.make(false).pipe(Atom.withLabel("sandbox:is-deleted:none"));
 
@@ -1546,72 +1132,15 @@ const EMPTY_SANDBOX_IDS_ATOM = Atom.make(EMPTY_SANDBOX_IDS).pipe(
   Atom.withLabel("sandbox:ids:none"),
 );
 
-const sandboxEnvironmentIdsAtom = Atom.make((get): ReadonlySet<EnvironmentId> => {
-  const entries = get(environmentCatalog.catalogValueAtom).entries;
-  const prefsResult = get(mobilePreferencesAtom);
-  const sandboxEnvironments = AsyncResult.isSuccess(prefsResult)
-    ? (prefsResult.value.sandboxEnvironments ?? {})
-    : {};
-  const next = new Set<EnvironmentId>();
-  for (const [environmentId, entry] of entries) {
-    if (entry.target._tag === "PrimaryConnectionTarget") continue;
-    if (isSandboxCatalogEntry(entry) || environmentId in sandboxEnvironments) {
-      next.add(environmentId);
-    }
-  }
-  const previous = Option.getOrNull(get.self<ReadonlySet<EnvironmentId>>());
-  if (
-    previous !== null &&
-    previous.size === next.size &&
-    [...next].every((id) => previous.has(id))
-  ) {
-    return previous;
-  }
-  return next;
-}).pipe(Atom.withLabel("sandbox:ids"));
+export const sandboxEnvironmentIdsAtom = sandboxRuntime.sandboxEnvironmentIdsAtom;
 
 export function useSandboxEnvironmentIds(enabled = true): ReadonlySet<EnvironmentId> {
   return useAtomValue(enabled ? sandboxEnvironmentIdsAtom : EMPTY_SANDBOX_IDS_ATOM);
 }
 
-/** Drops a deleted sandbox environment from the saved catalog and preferences. */
+/** Drops a deleted sandbox environment from the saved catalog. */
 export async function forgetDeletedSandboxEnvironment(environmentId: EnvironmentId): Promise<void> {
-  await forgetDeletedSandboxEnvironments([environmentId]);
-}
-
-async function forgetDeletedSandboxEnvironments(
-  environmentIds: ReadonlyArray<EnvironmentId>,
-): Promise<void> {
-  if (environmentIds.length === 0) return;
-  const removed = new Set<string>(environmentIds);
-  setDeletedSandboxOverrides(environmentIds, false);
-  for (const environmentId of environmentIds) {
-    await runAtomCommand(
-      appAtomRegistry,
-      environmentCatalog.remove,
-      { environmentId, recordRemoval: false },
-      {
-        label: "sandbox:forget-environment",
-        reportFailure: false,
-        reportDefect: false,
-      },
-    );
-  }
-  await runAtomCommand(
-    appAtomRegistry,
-    saveMobilePreferences,
-    {
-      transform: (current) => ({
-        sandboxEnvironments: Object.fromEntries(
-          Object.entries(current.sandboxEnvironments ?? {}).filter(([id]) => !removed.has(id)),
-        ),
-        deletedSandboxEnvironmentIds: (current.deletedSandboxEnvironmentIds ?? []).filter(
-          (id) => !removed.has(id),
-        ),
-      }),
-    },
-    { label: "sandbox:forget-environment", reportFailure: false, reportDefect: false },
-  );
+  await sandboxRuntime.forgetDeletedSandbox(environmentId);
 }
 
 /** Threads this device holds from an environment; a deleted sandbox that never loaded holds none. */
@@ -1626,21 +1155,20 @@ function localThreadCount(environmentId: EnvironmentId): number {
 
 /**
  * After a sandbox is removed: drops its saved environment when no chats would be lost with it,
- * and tracks deleted ones that still hold chats so their cached chats remain removable.
+ * and marks deleted ones that still hold chats so their cached chats remain readable and removable.
  */
 export async function forgetRemovedSandbox(
   sandbox: Pick<SandboxEntry, "name" | "sshHost"> & {
+    readonly environmentId?: SandboxEntry["environmentId"];
     readonly s3EnvironmentId?: SandboxEntry["s3EnvironmentId"];
   },
 ): Promise<void> {
-  const environmentId = sandboxConnectedEnvironmentId(sandbox);
-  if (environmentId === null) return;
-  if (localThreadCount(environmentId) > 0) {
-    await recordDeletedSandboxEnvironmentIds([environmentId]);
-    pruneSandboxConnectionsNow();
-    return;
-  }
-  await forgetDeletedSandboxEnvironment(environmentId);
+  await sandboxRuntime.markSandboxRemoved({
+    sandboxName: sandbox.name,
+    environmentId: (sandbox.environmentId as EnvironmentId | undefined) ?? null,
+    s3EnvironmentId: sandbox.s3EnvironmentId ?? null,
+    sshHost: sandbox.sshHost,
+  });
 }
 
 function sandboxConnectionRetentionDays() {
@@ -1648,29 +1176,12 @@ function sandboxConnectionRetentionDays() {
   return saved === undefined ? DEFAULT_SANDBOX_CONNECTION_RETENTION_DAYS : saved;
 }
 
-function isAsleepSandboxEnvironment(environmentId: EnvironmentId): boolean {
-  return (
-    appAtomRegistry.get(liveSandboxSleepStatusByEnvironmentIdAtom).get(environmentId) === "asleep"
-  );
-}
-
-const asleepSandboxIdsAtom = Atom.make((get): string => {
-  const sleepStates = get(liveSandboxSleepStatusByEnvironmentIdAtom);
-  const ids: Array<EnvironmentId> = [];
-  for (const [environmentId, state] of sleepStates) {
-    if (state === "asleep") ids.push(environmentId);
-  }
-  ids.sort();
-  return ids.join("\n");
-}).pipe(Atom.withLabel("sandbox:asleep-ids"));
-
 function sandboxConnectionPruneOptions() {
   const preferences = savedPreferences();
   return {
     retentionDays: sandboxConnectionRetentionDays(),
-    sandboxIds: new Set(Object.keys(preferences.sandboxEnvironments ?? {}) as Array<EnvironmentId>),
-    isGone: isDeletedSandboxEnvironment,
-    isAsleep: isAsleepSandboxEnvironment,
+    isGone: sandboxRuntime.isDeletedSandboxEnvironment,
+    isAsleep: sandboxRuntime.isAsleepSandboxEnvironment,
     hasLocalThreads: (environmentId: EnvironmentId) => localThreadCount(environmentId) > 0,
     ...(preferences.sandboxHostEnvironmentId === undefined
       ? {}
@@ -1691,7 +1202,7 @@ function pruneSandboxConnectionsNow(): void {
 /** Removes this device's sandbox connections older than the preference, for the app's life. */
 export function startOldSandboxConnectionPruning(): () => void {
   let retentionDays = sandboxConnectionRetentionDays();
-  let asleepIds = appAtomRegistry.get(asleepSandboxIdsAtom);
+  let asleepIds = appAtomRegistry.get(sandboxRuntime.asleepSandboxIdsAtom);
   return startSandboxConnectionPruning({
     registry: appAtomRegistry,
     command: environmentCatalog.pruneStaleSandboxConnections,
@@ -1703,7 +1214,7 @@ export function startOldSandboxConnectionPruning(): () => void {
         retentionDays = next;
         onChange();
       });
-      const stopAsleep = appAtomRegistry.subscribe(asleepSandboxIdsAtom, (next) => {
+      const stopAsleep = appAtomRegistry.subscribe(sandboxRuntime.asleepSandboxIdsAtom, (next) => {
         if (next === asleepIds) return;
         asleepIds = next;
         onChange();

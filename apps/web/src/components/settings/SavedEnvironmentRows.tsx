@@ -34,6 +34,7 @@ import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
+import { isSandboxCatalogEntry } from "@t3tools/client-runtime/state/sandbox-logic";
 import * as Option from "effect/Option";
 import { mSource, msg, T, useGT, useMessages, plural, part } from "gt-react";
 import type { MessageResolver } from "../../i18n/messages";
@@ -114,6 +115,14 @@ export function savedBackendStatus(
   if (!environment.entry.enabled && environment.connection.phase !== "unsupported")
     return { text: resolve(msg({ context: "environment switched off" })`Off`), tone: "muted" };
   const { connection } = environment;
+  if (connection.phase !== "connected") {
+    if (environment.entry.sandbox?.lifecycle === "deleted") {
+      return { text: resolve(msg("Archived")), tone: "muted" };
+    }
+    if (environment.entry.sandbox?.lifecycle === "asleep" || connection.dormant === true) {
+      return { text: resolve(msg("Sleeping")), tone: "muted" };
+    }
+  }
   const error = connectionErrorText(connection, resolve);
   switch (connection.phase) {
     case "connected":
@@ -292,6 +301,7 @@ export function SavedBackendListRow({
   return (
     <EnvironmentRow
       kind={machineKind}
+      isSandbox={isSandboxCatalogEntry(environment.entry)}
       label={environment.displayLabel}
       dimmed={!enabled}
       subtitle={
@@ -1111,10 +1121,14 @@ export function CloudRemoteEnvironmentRows({
   primaryEnvironmentId,
   savedEnvironments,
   only,
+  filter = "all",
+  empty,
 }: {
   readonly primaryEnvironmentId: EnvironmentId | null;
   readonly savedEnvironments: ReadonlyArray<EnvironmentPresentation>;
   readonly only?: EnvironmentId;
+  readonly filter?: "all" | "machines" | "sandboxes";
+  readonly empty?: React.ReactNode;
 }) {
   if (only !== undefined) {
     return (
@@ -1125,13 +1139,20 @@ export function CloudRemoteEnvironmentRows({
       />
     );
   }
+  const fallbackEmpty =
+    empty !== undefined ? (
+      empty
+    ) : filter === "sandboxes" ? null : (
+      <EmptyRemoteEnvironments cloudEnabled={hasCloudPublicConfig()} />
+    );
   return hasCloudPublicConfig() ? (
     <CloudEnvironmentConnectRows
+      filter={filter}
       primaryEnvironmentId={primaryEnvironmentId}
       savedEnvironments={savedEnvironments}
-      empty={<EmptyRemoteEnvironments />}
+      empty={fallbackEmpty}
     />
   ) : savedEnvironments.length === 0 ? (
-    <EmptyRemoteEnvironments cloudEnabled={false} />
+    fallbackEmpty
   ) : null;
 }

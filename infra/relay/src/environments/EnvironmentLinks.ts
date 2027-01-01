@@ -15,7 +15,9 @@ import {
   count,
   eq,
   exists,
+  gt,
   inArray,
+  isNotNull,
   isNull,
   lt,
   ne,
@@ -128,7 +130,14 @@ export class EnvironmentLinkPrunePersistenceError extends Schema.TaggedError<Env
 export class EnvironmentLinkUsagePersistenceError extends Schema.TaggedError<EnvironmentLinkUsagePersistenceError>()(
   "EnvironmentLinkUsagePersistenceError",
   {
-    operation: Schema.Literals(["mark-used", "count-stale", "list-stale", "revoke-stale"]),
+    operation: Schema.Literals([
+      "mark-used",
+      "count-stale",
+      "list-stale",
+      "count-stale-tunnels",
+      "list-stale-tunnels",
+      "revoke-stale",
+    ]),
     environmentId: Schema.optionalKey(Schema.String),
     cause: Schema.Defect(),
   },
@@ -171,6 +180,19 @@ export class EnvironmentLinks extends Context.Service<
       readonly userId?: string;
       readonly environmentPublicKey?: string;
     }) => Effect.Effect<void, EnvironmentLinkUsagePersistenceError>;
+    /** Active sandbox links last used before `before` whose tunnel is not yet released. */
+    readonly countStaleActiveSandboxTunnels: (input: {
+      readonly before: string;
+    }) => Effect.Effect<number, EnvironmentLinkUsagePersistenceError>;
+    readonly listStaleActiveSandboxTunnels: (input: {
+      readonly before: string;
+      readonly limit: number;
+      readonly after?: {
+        readonly lastUsedAt: string;
+        readonly userId: string;
+        readonly environmentId: string;
+      };
+    }) => Effect.Effect<ReadonlyArray<StaleSandboxLink>, EnvironmentLinkUsagePersistenceError>;
     /** Active sandbox links last used before `before`. */
     readonly countStaleSandbox: (input: {
       readonly before: string;
@@ -284,6 +306,19 @@ const staleSandboxLink = (before: string) =>
     lt(relayEnvironmentLinks.lastUsedAt, before),
   );
 
+const staleActiveSandboxTunnel = (before: string) =>
+  and(
+    staleSandboxLink(before),
+    isNotNull(relayManagedEndpointAllocations.tunnelId),
+    isNull(relayManagedEndpointAllocations.tunnelReleasedAt),
+    isNotNull(relayManagedEndpointAllocations.recoveryEnabledAt),
+    isNotNull(relayManagedEndpointAllocations.recoveryEnvironmentPublicKey),
+    eq(
+      relayManagedEndpointAllocations.recoveryEnvironmentPublicKey,
+      relayEnvironmentLinks.environmentPublicKey,
+    ),
+  );
+
 const linkSelection = {
   environmentId: relayEnvironmentLinks.environmentId,
   environmentLabel: relayEnvironmentLinks.environmentLabel,
@@ -291,6 +326,8 @@ const linkSelection = {
   endpointHttpBaseUrl: relayEnvironmentLinks.endpointHttpBaseUrl,
   endpointWsBaseUrl: relayEnvironmentLinks.endpointWsBaseUrl,
   endpointProviderKind: relayEnvironmentLinks.endpointProviderKind,
+  linkKind: relayEnvironmentLinks.linkKind,
+  sandboxMetadataJson: relayEnvironmentLinks.sandboxMetadataJson,
   createdAt: relayEnvironmentLinks.createdAt,
 };
 
@@ -315,6 +352,10 @@ function toLinkedEnvironment(
     },
     environmentPublicKey: row.environmentPublicKey,
     linkedAt: row.createdAt,
+    linkKind: row.linkKind,
+    ...(row.linkKind === "sandbox" && row.sandboxMetadataJson
+      ? { sandbox: row.sandboxMetadataJson }
+      : {}),
   };
 }
 
@@ -357,6 +398,12 @@ const make = Effect.gen(function* () {
               createdByDeviceId: request.deviceId ?? null,
               // Whoever links last decides: a sandbox someone links by hand is theirs to keep.
               linkKind: input.kind,
+              sandboxMetadataJson:
+                input.kind === "sandbox"
+                  ? request.sandbox !== undefined
+                    ? request.sandbox
+                    : relayEnvironmentLinks.sandboxMetadataJson
+                  : null,
               lastUsedAt: now,
               updatedAt: now,
               holdWebhooksWhileOffline: inheritedHoldWebhooks,
@@ -364,7 +411,13 @@ const make = Effect.gen(function* () {
             if (input.renews === undefined) {
               yield* db
                 .insert(relayEnvironmentLinks)
-                .values({ ...changes, userId: input.userId, environmentId, createdAt: now })
+                .values({
+                  ...changes,
+                  userId: input.userId,
+                  environmentId,
+                  sandboxMetadataJson: input.kind === "sandbox" ? (request.sandbox ?? null) : null,
+                  createdAt: now,
+                })
                 .onConflictDoUpdate({
                   target: [relayEnvironmentLinks.userId, relayEnvironmentLinks.environmentId],
                   set: {
@@ -445,6 +498,85 @@ const make = Effect.gen(function* () {
               new EnvironmentLinkUsagePersistenceError({
                 operation: "mark-used",
                 environmentId: input.environmentId,
+                cause,
+              }),
+          ),
+        );
+    }),
+
+    countStaleActiveSandboxTunnels: Effect.fn(
+      "relay.environment_links.count_stale_active_sandbox_tunnels",
+    )(function* (input) {
+      const rows = yield* db
+        .select({ count: count() })
+        .from(relayEnvironmentLinks)
+        .innerJoin(
+          relayManagedEndpointAllocations,
+          and(
+            eq(relayManagedEndpointAllocations.userId, relayEnvironmentLinks.userId),
+            eq(relayManagedEndpointAllocations.environmentId, relayEnvironmentLinks.environmentId),
+          ),
+        )
+        .where(staleActiveSandboxTunnel(input.before))
+        .pipe(
+          Effect.mapError(
+            (cause) =>
+              new EnvironmentLinkUsagePersistenceError({
+                operation: "count-stale-tunnels",
+                cause,
+              }),
+          ),
+        );
+      return rows[0]?.count ?? 0;
+    }),
+
+    listStaleActiveSandboxTunnels: Effect.fn(
+      "relay.environment_links.list_stale_active_sandbox_tunnels",
+    )(function* (input) {
+      return yield* db
+        .select({
+          userId: relayEnvironmentLinks.userId,
+          environmentId: relayEnvironmentLinks.environmentId,
+          lastUsedAt: sql<string>`${relayEnvironmentLinks.lastUsedAt}`,
+        })
+        .from(relayEnvironmentLinks)
+        .innerJoin(
+          relayManagedEndpointAllocations,
+          and(
+            eq(relayManagedEndpointAllocations.userId, relayEnvironmentLinks.userId),
+            eq(relayManagedEndpointAllocations.environmentId, relayEnvironmentLinks.environmentId),
+          ),
+        )
+        .where(
+          and(
+            staleActiveSandboxTunnel(input.before),
+            input.after
+              ? or(
+                  gt(relayEnvironmentLinks.lastUsedAt, input.after.lastUsedAt),
+                  and(
+                    eq(relayEnvironmentLinks.lastUsedAt, input.after.lastUsedAt),
+                    gt(relayEnvironmentLinks.userId, input.after.userId),
+                  ),
+                  and(
+                    eq(relayEnvironmentLinks.lastUsedAt, input.after.lastUsedAt),
+                    eq(relayEnvironmentLinks.userId, input.after.userId),
+                    gt(relayEnvironmentLinks.environmentId, input.after.environmentId),
+                  ),
+                )
+              : undefined,
+          ),
+        )
+        .orderBy(
+          asc(relayEnvironmentLinks.lastUsedAt),
+          asc(relayEnvironmentLinks.userId),
+          asc(relayEnvironmentLinks.environmentId),
+        )
+        .limit(input.limit)
+        .pipe(
+          Effect.mapError(
+            (cause) =>
+              new EnvironmentLinkUsagePersistenceError({
+                operation: "list-stale-tunnels",
                 cause,
               }),
           ),
@@ -545,9 +677,19 @@ const make = Effect.gen(function* () {
           endpointHttpBaseUrl: relayEnvironmentLinks.endpointHttpBaseUrl,
           endpointWsBaseUrl: relayEnvironmentLinks.endpointWsBaseUrl,
           endpointProviderKind: relayEnvironmentLinks.endpointProviderKind,
+          linkKind: relayEnvironmentLinks.linkKind,
+          sandboxMetadataJson: relayEnvironmentLinks.sandboxMetadataJson,
+          tunnelReleasedAt: relayManagedEndpointAllocations.tunnelReleasedAt,
           createdAt: relayEnvironmentLinks.createdAt,
         })
         .from(relayEnvironmentLinks)
+        .leftJoin(
+          relayManagedEndpointAllocations,
+          and(
+            eq(relayManagedEndpointAllocations.userId, relayEnvironmentLinks.userId),
+            eq(relayManagedEndpointAllocations.environmentId, relayEnvironmentLinks.environmentId),
+          ),
+        )
         .where(
           and(
             eq(relayEnvironmentLinks.userId, input.userId),
@@ -567,6 +709,11 @@ const make = Effect.gen(function* () {
                   row.endpointProviderKind as RelayClientEnvironmentRecord["endpoint"]["providerKind"],
               },
               linkedAt: row.createdAt,
+              linkKind: row.linkKind,
+              ...(row.tunnelReleasedAt !== null ? { tunnelReleased: true } : {}),
+              ...(row.linkKind === "sandbox" && row.sandboxMetadataJson
+                ? { sandbox: row.sandboxMetadataJson }
+                : {}),
             })),
           ),
           Effect.mapError(

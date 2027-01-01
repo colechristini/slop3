@@ -20,10 +20,15 @@ function connectedEnvironment(
     connectionState: input.connectionState ?? "connected",
     connectionError: input.connectionError ?? null,
     connectionErrorTraceId: input.connectionErrorTraceId ?? null,
+    ...(input.sandboxStatus !== undefined ? { sandboxStatus: input.sandboxStatus } : {}),
+    ...(input.sandboxLifecycle !== undefined ? { sandboxLifecycle: input.sandboxLifecycle } : {}),
   };
 }
 
-function cloudEnvironment(environmentId: string): RelayClientEnvironmentRecord {
+function cloudEnvironment(
+  environmentId: string,
+  overrides: Partial<RelayClientEnvironmentRecord> = {},
+): RelayClientEnvironmentRecord {
   return {
     environmentId: EnvironmentId.make(environmentId),
     label: environmentId,
@@ -33,11 +38,12 @@ function cloudEnvironment(environmentId: string): RelayClientEnvironmentRecord {
       providerKind: "cloudflare_tunnel",
     },
     linkedAt: "2026-01-01T00:00:00.000Z",
+    ...overrides,
   };
 }
 
 describe("mobile environment settings sections", () => {
-  it("keeps saved relay-managed connections under T3 Connect", () => {
+  it("keeps saved relay-managed connections under T3 Connect and separates sandboxes", () => {
     const local = connectedEnvironment({
       environmentId: "environment-local",
       isRelayManaged: false,
@@ -46,19 +52,36 @@ describe("mobile environment settings sections", () => {
       environmentId: "environment-cloud",
       isRelayManaged: true,
     });
+    const sleepingSandbox = connectedEnvironment({
+      environmentId: "sandbox-sleep",
+      isRelayManaged: true,
+      sandboxStatus: "sleeping",
+      sandboxLifecycle: "asleep",
+    });
+    const activeSandbox = connectedEnvironment({
+      environmentId: "sandbox-active",
+      isRelayManaged: true,
+      sandboxStatus: "active",
+      sandboxLifecycle: "awake",
+    });
 
     const sections = splitEnvironmentSections({
-      connectedEnvironments: [cloud, local],
+      connectedEnvironments: [cloud, sleepingSandbox, local, activeSandbox],
       cloudEnvironments: [
         cloudEnvironment("environment-cloud"),
         cloudEnvironment("environment-new"),
+        cloudEnvironment("sandbox-new", { linkKind: "sandbox" }),
       ],
     });
 
     expect(sections.localEnvironments).toEqual([local]);
     expect(sections.connectedCloudEnvironments).toEqual([cloud]);
+    expect(sections.sandboxEnvironments).toEqual([activeSandbox, sleepingSandbox]);
     expect(
       sections.availableCloudEnvironments.map((environment) => environment.environmentId),
     ).toEqual([EnvironmentId.make("environment-new")]);
+    expect(
+      sections.availableSandboxEnvironments.map((environment) => environment.environmentId),
+    ).toEqual([EnvironmentId.make("sandbox-new")]);
   });
 });

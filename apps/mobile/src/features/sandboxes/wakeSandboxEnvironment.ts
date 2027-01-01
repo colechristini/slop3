@@ -19,6 +19,7 @@ import {
   isDeletedSandboxEnvironmentAtom,
   liveSandboxNamesByEnvironmentIdAtom,
   liveSandboxProfilesByEnvironmentIdAtom,
+  sandboxEnvironmentIdsAtom,
   sandboxStatusAtom,
   wakeExistingSandboxEnvironment,
 } from "../../state/sandbox";
@@ -43,10 +44,10 @@ export function resolveSandboxHostForEnvironment(
   environmentId: EnvironmentId,
   saved: {
     readonly sandboxHostEnvironmentId?: string | undefined;
-    readonly sandboxEnvironments?: Readonly<Record<string, string>> | undefined;
     readonly sandboxControlPlaneUrl?: string | undefined;
   },
   presentations: ReadonlyMap<EnvironmentId, EnvironmentPresentation>,
+  sandboxEnvironmentIds?: ReadonlySet<EnvironmentId>,
 ) {
   return resolveSandboxHost({
     environments: [...presentations]
@@ -57,7 +58,7 @@ export function resolveSandboxHostForEnvironment(
         label: presentation.entry.target.label,
       })),
     preferredEnvironmentId: saved.sandboxHostEnvironmentId,
-    sandboxEnvironments: saved.sandboxEnvironments ?? {},
+    ...(sandboxEnvironmentIds ? { sandboxEnvironmentIds } : {}),
     controlPlaneUrl: normalizeSandboxControlPlaneUrl(saved.sandboxControlPlaneUrl),
   });
 }
@@ -70,12 +71,10 @@ export const sandboxNameForEnvironmentAtom = Atom.family((environmentId: Environ
       get(isDeletedSandboxEnvironmentAtom(environmentId))
     )
       return null;
-    const preferences = get(mobilePreferencesAtom);
-    const saved = AsyncResult.isSuccess(preferences) ? preferences.value : {};
     return (
       get(liveSandboxNamesByEnvironmentIdAtom).get(environmentId) ??
-      saved.sandboxEnvironments?.[environmentId] ??
-      (entry ? extractSandboxNameFromCatalogEntry(entry) : null)
+      (entry ? extractSandboxNameFromCatalogEntry(entry) : null) ??
+      null
     );
   }),
 );
@@ -89,13 +88,18 @@ export const wakeableSandboxTargetAtom = Atom.family((environmentId: Environment
       environmentId,
       AsyncResult.isSuccess(preferences) ? preferences.value : {},
       get(environmentPresentations.presentationsAtom),
+      get(sandboxEnvironmentIdsAtom),
     );
     if (host === null) return null;
+    const entry = get(environmentCatalog.catalogValueAtom).entries.get(environmentId);
     return {
       hostEnvironmentId: host.environmentId,
       sandboxEnvironmentId: environmentId,
       sandboxName,
-      sandboxProfile: get(liveSandboxProfilesByEnvironmentIdAtom).get(environmentId) ?? null,
+      sandboxProfile:
+        get(liveSandboxProfilesByEnvironmentIdAtom).get(environmentId) ??
+        entry?.sandbox?.profile ??
+        null,
     };
   }),
 );

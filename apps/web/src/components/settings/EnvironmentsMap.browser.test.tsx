@@ -87,4 +87,72 @@ describe("EnvironmentsMap", () => {
       host: "https://vm.example.ts.net",
     });
   });
+
+  it("renders sandbox group heading and count in stack details", async () => {
+    const graph = buildFleetGraph({
+      clientLabel: "This browser",
+      environments: [
+        {
+          ...hub,
+          outgoing: { state: "loaded", links: [] },
+        },
+        {
+          environmentId: EnvironmentId.make("sbx-1"),
+          label: "sbx-alpha",
+          machine: "server",
+          phase: "connected",
+          enabled: true,
+          routes: [],
+          activeRouteId: null,
+          refusedRouteIds: [],
+          offersLinks: false,
+          canWriteAccess: false,
+          hasLinkAddress: false,
+          sandbox: "active",
+          outgoing: { state: "loaded", links: [] },
+        },
+        {
+          environmentId: EnvironmentId.make("sbx-2"),
+          label: "sbx-beta",
+          machine: "server",
+          phase: "connected",
+          enabled: true,
+          routes: [],
+          activeRouteId: null,
+          refusedRouteIds: [],
+          offersLinks: false,
+          canWriteAccess: false,
+          hasLinkAddress: false,
+          sandbox: "active",
+          outgoing: { state: "loaded", links: [] },
+        },
+      ],
+      connectMachines: [],
+      now: linkedAt,
+    });
+    const stacks = fleetStacks(graph, new Set());
+    const activeStack = stacks.find((stack) => stack.id === "fold:active-sandboxes");
+    expect(activeStack).toBeDefined();
+
+    await using _screen = await render(
+      <FleetDetails
+        graph={graph}
+        stacks={stacks}
+        environments={[]}
+        connectProblem={null}
+        selection={{ kind: "stack", id: activeStack!.id }}
+        found={null}
+        onSelect={() => {}}
+        onLinkFrom={() => {}}
+        onLinkBack={() => {}}
+        onToggleStack={() => {}}
+        renderSavedEnvironment={() => null}
+        renderConnectMachine={() => null}
+        onAddEnvironment={() => {}}
+      />,
+    );
+
+    await expect.element(page.getByText("Active sandboxes")).toBeVisible();
+    await expect.element(page.getByText("2 sandboxes")).toBeVisible();
+  });
 });

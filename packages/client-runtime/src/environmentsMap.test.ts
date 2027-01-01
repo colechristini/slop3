@@ -11,6 +11,7 @@ import {
   fleetLinkAction,
   fleetLinkOffer,
   fleetNameMatches,
+  fleetNeighborhood,
   fleetSearch,
   fleetStacks,
   isRouteEdge,
@@ -224,6 +225,62 @@ describe("fleetStacks", () => {
     expect(open!.expanded).toBe(true);
     // An open stack draws its first machines; the rest stay in the details.
     expect(open!.shownIds).toEqual(open!.memberIds.slice(0, FLEET_STACK_SHOWN_MAX));
+  });
+
+  it("always condenses active and sleeping sandboxes into two boxes, even when peer-linked", () => {
+    const graph = build(
+      [
+        environment("laptop", [link("sbx-a"), link("sbx-b")]),
+        environment("sbx-a", "loaded", { sandbox: "active" }),
+        environment("sbx-b", "unknown", { phase: "available", sandbox: "sleeping" }),
+        environment("sbx-target-host", [link("vm-1")], { sandbox: "active" }),
+      ],
+      [{ ...connectMachine("sbx-c"), availability: "offline", sandbox: "sleeping" }],
+    );
+    const stacks = fleetStacks(graph, new Set());
+    expect(
+      stacks.map((stack) => [stack.id, stack.group, stack.memberIds, stack.reachable]),
+    ).toEqual([
+      ["fold:active-sandboxes", "active-sandboxes", [node("sbx-a")], 1],
+      ["fold:sleeping-sandboxes", "sleeping-sandboxes", [node("sbx-b"), node("sbx-c")], 0],
+    ]);
+
+    const membersOf = (items: ReturnType<typeof fleetStacks>) =>
+      new Map(items.flatMap((stack) => stack.memberIds.map((member) => [member, stack.id])));
+    const closed = layoutFleetGraph(graph, stacks);
+    expectNoOverlap(closed, membersOf(stacks));
+    // A sandbox with an outgoing link to a target-only machine stays drawn as an anchor.
+    expect(closed.nodes.has(node("sbx-target-host"))).toBe(true);
+    expect(closed.nodes.has(node("vm-1"))).toBe(true);
+
+    const expanded = fleetStacks(
+      graph,
+      new Set(["fold:active-sandboxes", "fold:sleeping-sandboxes"]),
+    );
+    expectNoOverlap(layoutFleetGraph(graph, expanded), membersOf(expanded));
+
+    expect(fleetSearch(graph, "sbx-b")).toEqual([node("sbx-b")]);
+    const laptopFocus = fleetNeighborhood(graph, stacks, { kind: "node", id: node("laptop") });
+    expect(laptopFocus.edges.has(`link:${node("laptop")}>${node("sbx-a")}`)).toBe(true);
+    expect(laptopFocus.edges.has(`link:${node("laptop")}>${node("sbx-b")}`)).toBe(true);
+    const activeStackFocus = fleetNeighborhood(graph, stacks, {
+      kind: "stack",
+      id: "fold:active-sandboxes",
+    });
+    expect(activeStackFocus.nodes.has(node("laptop"))).toBe(true);
+  });
+
+  it("does not count sandboxes toward the regular-environment folding threshold", () => {
+    const graph = build([
+      ...Array.from({ length: 5 }, (_, index) =>
+        environment(`host-${index}`, "unknown", { phase: "offline" }),
+      ),
+      ...Array.from({ length: 10 }, (_, index) =>
+        environment(`sbx-${index}`, "unknown", { phase: "available", sandbox: "sleeping" }),
+      ),
+    ]);
+    const stacks = fleetStacks(graph, new Set());
+    expect(stacks.map((stack) => stack.id)).toEqual(["fold:sleeping-sandboxes"]);
   });
 });
 

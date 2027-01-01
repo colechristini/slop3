@@ -85,6 +85,9 @@ export interface LinkedRelayEnvironment {
   status: "online" | "offline";
   checkedAt: string;
   descriptor: ExecutionEnvironmentDescriptor | undefined;
+  linkKind?: RelayClientEnvironmentRecord["linkKind"];
+  tunnelReleased?: RelayClientEnvironmentRecord["tunnelReleased"];
+  sandbox?: RelayClientEnvironmentRecord["sandbox"];
   /** Optional override returned on `/connect` (e.g. testing mismatched environmentId). */
   connectEnvironmentIdOverride?: EnvironmentId | undefined;
   /** Optional fault returned on `/connect`. */
@@ -117,6 +120,9 @@ export interface FakeRelay {
       readonly status?: "online" | "offline";
       readonly checkedAt?: string;
       readonly descriptor?: ExecutionEnvironmentDescriptor;
+      readonly linkKind?: RelayClientEnvironmentRecord["linkKind"];
+      readonly tunnelReleased?: RelayClientEnvironmentRecord["tunnelReleased"];
+      readonly sandbox?: RelayClientEnvironmentRecord["sandbox"];
     },
   ) => LinkedRelayEnvironment;
   unlinkHost: (environmentId: EnvironmentId) => void;
@@ -198,6 +204,9 @@ export const makeFakeRelay = Effect.fn("ClientTestkit.makeFakeRelay")(function* 
       status: options?.status ?? "online",
       checkedAt: options?.checkedAt ?? "2026-06-06T00:00:00.000Z",
       descriptor: options?.descriptor ?? host.descriptor,
+      ...(options?.linkKind === undefined ? {} : { linkKind: options.linkKind }),
+      ...(options?.tunnelReleased === undefined ? {} : { tunnelReleased: options.tunnelReleased }),
+      ...(options?.sandbox === undefined ? {} : { sandbox: options.sandbox }),
     };
     environments.set(host.environmentId, record);
     return record;
@@ -243,6 +252,9 @@ export const makeFakeRelay = Effect.fn("ClientTestkit.makeFakeRelay")(function* 
             label: env.label,
             endpoint: env.endpoint,
             linkedAt: env.linkedAt,
+            ...(env.linkKind === undefined ? {} : { linkKind: env.linkKind }),
+            ...(env.tunnelReleased === undefined ? {} : { tunnelReleased: env.tunnelReleased }),
+            ...(env.sandbox === undefined ? {} : { sandbox: env.sandbox }),
           }),
         );
         return Response.json({ environments: records });

@@ -973,6 +973,41 @@ it.effect("reads, searches, shows, and caches mode in sbxctl knowledge-cli mode"
           threadId: ThreadId.make("e2318a9b-bbb2-456d-b521-9426dda72b06"),
         });
         assert.isTrue(Option.isSome(foundResult));
+
+        const parsedWithEnvId = parseSbxSearchSessionsStdout(
+          JSON.stringify({
+            sessions: [
+              {
+                id: "sess-canonical",
+                title: "Canonical env session",
+                harness: "t3",
+                sandbox: "bright-owl",
+                environmentId: "env-canonical-123",
+                person: "cole",
+                updatedAt: "2026-12-15T23:38:34.834Z",
+              },
+            ],
+          }),
+        );
+        assert.equal(parsedWithEnvId[0]?.environmentId, "env-canonical-123");
+
+        const parsedShownWithEnvId = parseSbxShowSessionStdout(
+          JSON.stringify({
+            session: {
+              id: "sess-canonical",
+              title: "Canonical env session",
+              harness: "t3",
+              sandbox: "bright-owl",
+              s3EnvironmentId: "env-legacy-456",
+              person: "cole",
+              updatedAt: "2026-12-15T23:38:34.834Z",
+              transcript: "hello canonical",
+              truncated: false,
+            },
+          }),
+          1000,
+        );
+        assert.equal(parsedShownWithEnvId.session?.environmentId, "env-legacy-456");
       }).pipe(
         Effect.provide(
           makeLayer({

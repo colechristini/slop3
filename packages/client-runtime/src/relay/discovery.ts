@@ -215,6 +215,17 @@ export const make = Effect.fn("RelayEnvironmentDiscovery.make")(function* (
     clerkToken: string,
     environment: RelayClientEnvironmentRecord,
   ) {
+    if (environment.tunnelReleased === true) {
+      yield* clearOfflineReport(environment.environmentId);
+      yield* updateEnvironment(generation, environment.environmentId, (current) => ({
+        ...current,
+        environment,
+        availability: "offline",
+        status: Option.none(),
+        error: Option.none(),
+      }));
+      return;
+    }
     const result = yield* relay
       .getEnvironmentStatus({
         clerkToken,
@@ -392,7 +403,7 @@ export const make = Effect.fn("RelayEnvironmentDiscovery.make")(function* (
       for (const environment of environments) {
         next.set(environment.environmentId, {
           environment,
-          availability: "checking",
+          availability: environment.tunnelReleased === true ? "offline" : "checking",
           status: Option.none(),
           error: Option.none(),
         });
@@ -469,7 +480,14 @@ export const make = Effect.fn("RelayEnvironmentDiscovery.make")(function* (
       const known = (yield* SubscriptionRef.get(state)).environments;
       if (
         listed.length === known.size &&
-        listed.every((environment) => known.has(environment.environmentId))
+        listed.every((environment) => {
+          const existing = known.get(environment.environmentId);
+          return (
+            existing !== undefined &&
+            existing.environment.tunnelReleased === environment.tunnelReleased &&
+            existing.environment.linkKind === environment.linkKind
+          );
+        })
       ) {
         // A refresh already holding the lock checks every status itself; one queued behind
         // this recheck publishes after it, so a late reply never overwrites newer state. After one

@@ -5,6 +5,7 @@ import type {
   OrchestrationV2ShellSnapshot,
   OrchestrationV2ThreadDetailSnapshot,
 } from "@t3tools/contracts/orchestrationV2";
+import type { SandboxCatalogMetadata } from "@t3tools/contracts/sandbox";
 import type { ServerConfig } from "@t3tools/contracts/server";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -66,6 +67,7 @@ export interface InMemoryStorage {
   readonly pinnedEnvs: Set<EnvironmentId>;
   readonly lastConnectedRoutes: Map<EnvironmentId, string>;
   readonly connectionActivity: Map<EnvironmentId, StoredConnectionActivity>;
+  readonly sandboxMetadata: Map<EnvironmentId, SandboxCatalogMetadata>;
   readonly awaitLastConnectedRoute: (
     environmentId: EnvironmentId,
     expectedRouteId: string | undefined,
@@ -154,6 +156,7 @@ export const makeInMemoryStorage = (): InMemoryStorage => {
   const pinnedEnvs = new Set<EnvironmentId>();
   const lastConnectedRoutes = new Map<EnvironmentId, string>();
   const connectionActivity = new Map<EnvironmentId, StoredConnectionActivity>();
+  const sandboxMetadata = new Map<EnvironmentId, SandboxCatalogMetadata>();
   const lastConnectedRouteWaiters = new Set<() => void>();
   const notifyLastConnectedRouteWaiters = () => {
     for (const notify of lastConnectedRouteWaiters) notify();
@@ -204,6 +207,7 @@ export const makeInMemoryStorage = (): InMemoryStorage => {
     pinnedEnvs,
     lastConnectedRoutes,
     connectionActivity,
+    sandboxMetadata,
     awaitLastConnectedRoute,
     profiles,
     credentials,
@@ -236,6 +240,9 @@ export const makeInMemoryStorage = (): InMemoryStorage => {
           ),
           listActivity: Effect.sync(
             () => new Map<EnvironmentId, StoredConnectionActivity>(connectionActivity),
+          ),
+          listSandboxMetadata: Effect.sync(
+            () => new Map<EnvironmentId, SandboxCatalogMetadata>(sandboxMetadata),
           ),
         }),
       );
@@ -341,6 +348,7 @@ export const makeInMemoryStorage = (): InMemoryStorage => {
             dpopTokens.delete(environmentId);
             lastConnectedRoutes.delete(environmentId);
             connectionActivity.delete(environmentId);
+            sandboxMetadata.delete(environmentId);
             if (options?.preservePin !== true) {
               pinnedEnvs.delete(environmentId);
             }
@@ -378,6 +386,14 @@ export const makeInMemoryStorage = (): InMemoryStorage => {
             Effect.sync(() => {
               if (targetsByEnv.has(activity.environmentId)) {
                 connectionActivity.set(activity.environmentId, activity);
+              }
+            }),
+          setSandboxMetadata: (environmentId, sandbox) =>
+            Effect.sync(() => {
+              if (sandbox === null) {
+                sandboxMetadata.delete(environmentId);
+              } else if (targetsByEnv.has(environmentId)) {
+                sandboxMetadata.set(environmentId, sandbox);
               }
             }),
         }),

@@ -6,6 +6,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Redacted from "effect/Redacted";
+import * as Schema from "effect/Schema";
 
 import { SERVICE_LINK_FOR_HEADER, SERVICE_LINK_TOKEN_PREFIX } from "../src/auth/ServiceLink.ts";
 import * as StaleSandboxLinks from "../src/environments/StaleSandboxLinks.ts";
@@ -23,11 +24,12 @@ const SANDBOX_LINK_FLAGS = {
   managedTunnelsEnabled: true,
 } as const;
 const challengeBody = JSON.stringify(SANDBOX_LINK_FLAGS);
-const linkBody = (proof: string) => JSON.stringify({ proof, ...SANDBOX_LINK_FLAGS });
+const encodeJson = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
 
 const serviceLinkConfig = {
   serviceLink: { secret: Redacted.make(SERVICE_SECRET), users: [SANDBOX_EMAIL] },
   sandboxLinkRetentionDays: 3,
+  sandboxLinkHardRevokeDays: 90,
 } as const;
 
 /** Clerk's user lookup, the one call a service link makes outside the relay. */
@@ -46,7 +48,15 @@ const withClerkUser = <A, E, R>(userId: string, effect: Effect.Effect<A, E, R>) 
   );
 
 /** What sbxctl's S3 plugin does: challenge and link with the relay's link secret. */
-const linkAsSandbox = (user: Story.UserRef, host: Story.HostRef): Story.StoryStep =>
+const linkAsSandbox = (
+  user: Story.UserRef,
+  host: Story.HostRef,
+  sandbox?: {
+    readonly sandboxName: string;
+    readonly profile?: string;
+    readonly controlPlaneUrl?: string;
+  },
+): Story.StoryStep =>
   Story.do(`sbxctl links ${host.id} for ${user.userId}`, (state) =>
     Effect.gen(function* () {
       const headers = {
@@ -67,10 +77,28 @@ const linkAsSandbox = (user: Story.UserRef, host: Story.HostRef): Story.StorySte
       });
       const linked = yield* state.http("POST", "/v1/client/environment-links", {
         headers,
-        body: linkBody(proof),
+        body: yield* encodeJson({
+          proof,
+          ...SANDBOX_LINK_FLAGS,
+          ...(sandbox ? { sandbox } : {}),
+        }),
       });
       expect(linked.status).toBe(200);
       yield* state.recordLinkResponse(user, host, linked);
+    }),
+  );
+
+const releaseAsSandbox = (host: Story.HostRef): Story.StoryStep =>
+  Story.do(`sbxctl releases tunnel for ${host.id} on sleep`, (state) =>
+    Effect.gen(function* () {
+      const res = yield* state.http("DELETE", `/v1/client/environment-links/${host.id}/tunnel`, {
+        headers: {
+          authorization: `Bearer ${SERVICE_LINK_TOKEN_PREFIX}${SERVICE_SECRET}`,
+          [SERVICE_LINK_FOR_HEADER]: SANDBOX_EMAIL,
+        },
+      });
+      expect(res.status).toBe(200);
+      expect(res.body).toEqual({ ok: true });
     }),
   );
 
@@ -117,94 +145,220 @@ const expectLink = (
       ),
   );
 
-describe("Spec: unused sandbox links are unlinked; manual links never are", () => {
-  it.effect("classifies, sweeps after the retention window, frees the slot, and re-pairs", () => {
-    const story = Story.make({
-      name: "stale-sandbox-links",
-      startTime: START,
-      config: { ...serviceLinkConfig, sandboxLinkCleanupMode: "enabled" },
-    });
-    const alice = Story.User.ref("user_sandbox_maker");
-    const idle = Story.Host.ref("env-sbx-idle", { label: "sbx-idle-otter" });
-    const busy = Story.Host.ref("env-sbx-busy", { label: "sbx-busy-otter" });
-    // Labelled like a sandbox, but linked by hand: only who linked it decides.
-    const laptop = Story.Host.ref("env-laptop", { label: "sbx-laptop" });
-    let idleTunnelId = "";
+describe("Spec: unused sandbox links release tunnels first and only revoke after dormant retention; manual links never are", () => {
+  it.effect(
+    "releases idle sandbox tunnels at 3 days, keeps links dormant, supports sleep release, and hard-revokes at 90 days",
+    () => {
+      const story = Story.make({
+        name: "stale-sandbox-links",
+        startTime: START,
+        config: { ...serviceLinkConfig, sandboxLinkCleanupMode: "enabled" },
+      });
+      const alice = Story.User.ref("user_sandbox_maker");
+      const idle = Story.Host.ref("env-sbx-idle", { label: "sbx-idle-otter" });
+      const sleeping = Story.Host.ref("env-sbx-sleep", { label: "sbx-sleep-otter" });
+      const busy = Story.Host.ref("env-sbx-busy", { label: "sbx-busy-otter" });
+      // Labelled like a sandbox, but linked by hand: only who linked it decides.
+      const laptop = Story.Host.ref("env-laptop", { label: "sbx-laptop" });
+      let idleTunnelId = "";
+      let sleepingTunnelId = "";
 
-    return withClerkUser(
-      alice.userId,
-      story(
-        Story.User.exists(alice),
-        linkAsSandbox(alice, idle),
-        linkAsSandbox(alice, busy),
-        Story.User.link(alice, laptop),
-        expectLink(alice, idle, { linkKind: "sandbox", active: true }),
-        expectLink(alice, busy, { linkKind: "sandbox", active: true }),
-        expectLink(alice, laptop, { linkKind: "manual", active: true }),
-        expectSandboxLinkStatus(idle, true),
-        Story.do("record the idle sandbox's tunnel", (state) => {
-          idleTunnelId = state.getLinkedHost(idle).tunnelId!;
-        }),
-
-        // A connect the environment answers is use.
-        Story.advance("2 days"),
-        Story.User.connect(alice, busy),
-        Story.ok(),
-
-        // Inside the window nothing goes, however old the manual link.
-        Story.advance("1 day"),
-        Story.cron(),
-        expectLink(alice, idle, { linkKind: "sandbox", active: true }),
-
-        Story.advance("1 minute"),
-        Story.cron(),
-        expectLink(alice, idle, { linkKind: "sandbox", active: false }),
-        expectLink(alice, busy, { linkKind: "sandbox", active: true }),
-        expectLink(alice, laptop, { linkKind: "manual", active: true }),
-        expectSandboxLinkStatus(idle, false),
-        expectSandboxLinkStatus(busy, true),
-        Story.expect("the idle sandbox's tunnel, DNS and credentials are gone", (state) =>
-          Effect.gen(function* () {
-            expect(state.ctx.cloudflare.tunnels.get(idleTunnelId)?.deletedAt).not.toBeNull();
-            const allocations = yield* Effect.promise(() =>
-              state.ctx.db
-                .select()
-                .from(RelaySchema.relayManagedEndpointAllocations)
-                .where(eq(RelaySchema.relayManagedEndpointAllocations.environmentId, idle.id)),
-            );
-            expect(allocations).toEqual([]);
-            const credentials = yield* Effect.promise(() =>
-              state.ctx.db
-                .select({ revokedAt: RelaySchema.relayEnvironmentCredentials.revokedAt })
-                .from(RelaySchema.relayEnvironmentCredentials)
-                .where(eq(RelaySchema.relayEnvironmentCredentials.environmentId, idle.id)),
-            );
-            expect(credentials.length).toBeGreaterThan(0);
-            expect(credentials.every((row) => row.revokedAt !== null)).toBe(true);
+      return withClerkUser(
+        alice.userId,
+        story(
+          Story.User.exists(alice),
+          linkAsSandbox(alice, idle, {
+            sandboxName: "idle-otter",
+            profile: "dev",
+            controlPlaneUrl: "https://sbx.example.test",
           }),
-        ),
-        // The tunnel meter counts the account's listed tunnel environments.
-        Story.User.listEnvironments(alice),
-        Story.response("only the used sandbox and the manual link are listed", (res) => {
-          const listed = (
-            res.body as { readonly environments: ReadonlyArray<{ readonly environmentId: string }> }
-          ).environments.map((environment) => environment.environmentId);
-          expect(listed.toSorted()).toEqual([laptop.id, busy.id].toSorted());
-        }),
-        Story.User.connect(alice, idle, { dpop: Story.Dpop.ref("after-sweep") }),
-        Story.status(403),
+          Story.Host.registerRecovery(idle),
+          linkAsSandbox(alice, sleeping, { sandboxName: "sleep-otter" }),
+          Story.Host.registerRecovery(sleeping),
+          linkAsSandbox(alice, busy),
+          Story.Host.registerRecovery(busy),
+          expectLink(alice, idle, { linkKind: "sandbox", active: true }),
+          expectLink(alice, sleeping, { linkKind: "sandbox", active: true }),
+          expectLink(alice, busy, { linkKind: "sandbox", active: true }),
+          expectSandboxLinkStatus(idle, true),
+          Story.do("record sandbox tunnels", (state) => {
+            idleTunnelId = state.getLinkedHost(idle).tunnelId!;
+            sleepingTunnelId = state.getLinkedHost(sleeping).tunnelId!;
+            const busyTunnelId = state.getLinkedHost(busy).tunnelId!;
+            for (const id of [idleTunnelId, sleepingTunnelId, busyTunnelId]) {
+              const tunnel = state.ctx.cloudflare.tunnels.get(id)!;
+              tunnel.status = "healthy";
+              tunnel.connsInactiveAt = null;
+            }
+          }),
 
-        // Pairing again starts a fresh window.
-        linkAsSandbox(alice, idle),
-        expectLink(alice, idle, { linkKind: "sandbox", active: true }),
-        expectSandboxLinkStatus(idle, true),
-        Story.cron(),
-        expectLink(alice, idle, { linkKind: "sandbox", active: true }),
-        Story.User.connect(alice, idle, { dpop: Story.Dpop.ref("after-sweep") }),
-        Story.ok(),
-      ),
-    );
-  });
+          // ServiceLink immediately releases the tunnel on `sbx sleep` while keeping the link active
+          // and freeing a tunnel slot under the default limit so linking the laptop below succeeds.
+          releaseAsSandbox(sleeping),
+          expectLink(alice, sleeping, { linkKind: "sandbox", active: true }),
+          expectSandboxLinkStatus(sleeping, true),
+          Story.expect("sleeping sandbox tunnel is released immediately", (state) =>
+            Effect.gen(function* () {
+              expect(state.ctx.cloudflare.tunnels.get(sleepingTunnelId)?.deletedAt).not.toBeNull();
+              const allocations = yield* Effect.promise(() =>
+                state.ctx.db
+                  .select({
+                    tunnelReleasedAt: RelaySchema.relayManagedEndpointAllocations.tunnelReleasedAt,
+                  })
+                  .from(RelaySchema.relayManagedEndpointAllocations)
+                  .where(
+                    eq(RelaySchema.relayManagedEndpointAllocations.environmentId, sleeping.id),
+                  ),
+              );
+              expect(allocations[0]?.tunnelReleasedAt).not.toBeNull();
+            }),
+          ),
+          Story.User.link(alice, laptop),
+          expectLink(alice, laptop, { linkKind: "manual", active: true }),
+
+          // A connect the environment answers is use.
+          Story.advance("2 days"),
+          Story.User.connect(alice, busy),
+          Story.ok(),
+
+          // Inside the window nothing goes, however old the manual link.
+          Story.advance("1 day"),
+          Story.cron(),
+          expectLink(alice, idle, { linkKind: "sandbox", active: true }),
+          Story.expect("idle sandbox tunnel is still intact inside 3 days", (state) => {
+            expect(state.ctx.cloudflare.tunnels.get(idleTunnelId)?.deletedAt).toBeNull();
+          }),
+
+          // Past 3 days idle with its tunnel down, the tunnel is released while the link stays active and dormant.
+          Story.advance("1 minute"),
+          Story.do("mark idle tunnel down past retention", (state) => {
+            const tunnel = state.ctx.cloudflare.tunnels.get(idleTunnelId)!;
+            tunnel.status = "down";
+            tunnel.connsInactiveAt = "2026-12-01T12:00:00.000Z";
+          }),
+          Story.cron(),
+          expectLink(alice, idle, { linkKind: "sandbox", active: true }),
+          expectLink(alice, busy, { linkKind: "sandbox", active: true }),
+          expectLink(alice, laptop, { linkKind: "manual", active: true }),
+          expectSandboxLinkStatus(idle, true),
+          expectSandboxLinkStatus(busy, true),
+          Story.expect(
+            "the idle sandbox's tunnel is released while allocation and link stay",
+            (state) =>
+              Effect.gen(function* () {
+                expect(state.ctx.cloudflare.tunnels.get(idleTunnelId)?.deletedAt).not.toBeNull();
+                const allocations = yield* Effect.promise(() =>
+                  state.ctx.db
+                    .select({
+                      tunnelReleasedAt:
+                        RelaySchema.relayManagedEndpointAllocations.tunnelReleasedAt,
+                    })
+                    .from(RelaySchema.relayManagedEndpointAllocations)
+                    .where(eq(RelaySchema.relayManagedEndpointAllocations.environmentId, idle.id)),
+                );
+                expect(allocations).toHaveLength(1);
+                expect(allocations[0]?.tunnelReleasedAt).not.toBeNull();
+              }),
+          ),
+          // Status reports tunnel_released immediately without a 403 or dead upstream probe.
+          Story.User.checkStatus(alice, idle, { dpop: Story.Dpop.ref("after-tunnel-release") }),
+          Story.ok({ status: "offline", offlineReason: "tunnel_released" }),
+          // listEnvironments exposes linkKind, tunnelReleased, and sandbox metadata.
+          Story.User.listEnvironments(alice),
+          Story.response("dormant sandboxes are listed with linkKind and tunnelReleased", (res) => {
+            const listed = (
+              res.body as {
+                readonly environments: ReadonlyArray<{
+                  readonly environmentId: string;
+                  readonly linkKind?: string;
+                  readonly tunnelReleased?: boolean;
+                  readonly sandbox?: {
+                    readonly sandboxName: string;
+                    readonly profile?: string;
+                    readonly controlPlaneUrl?: string;
+                  };
+                }>;
+              }
+            ).environments;
+            const byId = new Map(listed.map((env) => [env.environmentId, env]));
+            expect(byId.get(idle.id)).toMatchObject({
+              linkKind: "sandbox",
+              tunnelReleased: true,
+              sandbox: {
+                sandboxName: "idle-otter",
+                profile: "dev",
+                controlPlaneUrl: "https://sbx.example.test",
+              },
+            });
+            expect(byId.get(sleeping.id)).toMatchObject({
+              linkKind: "sandbox",
+              tunnelReleased: true,
+              sandbox: { sandboxName: "sleep-otter" },
+            });
+            expect(byId.get(busy.id)?.linkKind).toBe("sandbox");
+            expect(byId.get(busy.id)?.tunnelReleased).toBeUndefined();
+            expect(byId.get(laptop.id)?.linkKind).toBe("manual");
+            expect(byId.get(laptop.id)?.sandbox).toBeUndefined();
+          }),
+
+          // Re-linking restores the tunnel and clears tunnelReleased.
+          linkAsSandbox(alice, idle),
+          expectLink(alice, idle, { linkKind: "sandbox", active: true }),
+          Story.User.listEnvironments(alice),
+          Story.response("re-linked sandbox is no longer tunnelReleased", (res) => {
+            const byId = new Map(
+              (
+                res.body as {
+                  readonly environments: ReadonlyArray<{
+                    readonly environmentId: string;
+                    readonly tunnelReleased?: boolean;
+                    readonly sandbox?: { readonly sandboxName: string };
+                  }>;
+                }
+              ).environments.map((env) => [env.environmentId, env]),
+            );
+            expect(byId.get(idle.id)?.tunnelReleased).toBeUndefined();
+            expect(byId.get(idle.id)?.sandbox?.sandboxName).toBe("idle-otter");
+          }),
+          Story.User.connect(alice, idle, { dpop: Story.Dpop.ref("after-relink") }),
+          Story.ok(),
+
+          // Only after 90 days unused is a dormant sandbox link hard-revoked.
+          Story.advance("90 days"),
+          Story.cron(),
+          expectLink(alice, sleeping, { linkKind: "sandbox", active: false }),
+          expectLink(alice, busy, { linkKind: "sandbox", active: false }),
+          expectLink(alice, laptop, { linkKind: "manual", active: true }),
+          expectSandboxLinkStatus(sleeping, false),
+          Story.User.connect(alice, sleeping, { dpop: Story.Dpop.ref("after-hard-revoke") }),
+          Story.status(403),
+          Story.expect(
+            "hard-revoked dormant sandbox allocation and credentials are gone",
+            (state) =>
+              Effect.gen(function* () {
+                const allocations = yield* Effect.promise(() =>
+                  state.ctx.db
+                    .select()
+                    .from(RelaySchema.relayManagedEndpointAllocations)
+                    .where(
+                      eq(RelaySchema.relayManagedEndpointAllocations.environmentId, sleeping.id),
+                    ),
+                );
+                expect(allocations).toEqual([]);
+                const credentials = yield* Effect.promise(() =>
+                  state.ctx.db
+                    .select({ revokedAt: RelaySchema.relayEnvironmentCredentials.revokedAt })
+                    .from(RelaySchema.relayEnvironmentCredentials)
+                    .where(eq(RelaySchema.relayEnvironmentCredentials.environmentId, sleeping.id)),
+                );
+                expect(credentials.length).toBeGreaterThan(0);
+                expect(credentials.every((row) => row.revokedAt !== null)).toBe(true);
+              }),
+          ),
+        ),
+      );
+    },
+  );
 
   it.effect("only reports in dry-run", () => {
     const story = Story.make({
@@ -220,15 +374,145 @@ describe("Spec: unused sandbox links are unlinked; manual links never are", () =
       story(
         Story.User.exists(alice),
         linkAsSandbox(alice, box),
+        Story.Host.registerRecovery(box),
         Story.advance("4 days"),
         Story.do("sweep", ({ ctx }) =>
           ctx.run(StaleSandboxLinks.StaleSandboxLinks.use((sweeper) => sweeper.sweep)).pipe(
             Effect.map((result) => {
-              expect(result).toMatchObject({ mode: "dry-run", stale: 1, unlinked: 0 });
+              expect(result).toMatchObject({
+                mode: "dry-run",
+                staleTunnels: 1,
+                releasedTunnels: 0,
+                stale: 0,
+                unlinked: 0,
+              });
             }),
           ),
         ),
         expectLink(alice, box, { linkKind: "sandbox", active: true }),
+      ),
+    );
+  });
+
+  it.effect(
+    "skips unrecoverable sandboxes in the 3-day sweep and reports unlinked after explicit sleep release",
+    () => {
+      const story = Story.make({
+        name: "stale-sandbox-links-unrecoverable",
+        startTime: START,
+        config: { ...serviceLinkConfig, sandboxLinkCleanupMode: "enabled" },
+      });
+      const alice = Story.User.ref("user_sandbox_unrecoverable");
+      const box = Story.Host.ref("env-sbx-no-recovery", { label: "sbx-no-recovery" });
+      let tunnelId = "";
+
+      return withClerkUser(
+        alice.userId,
+        story(
+          Story.User.exists(alice),
+          linkAsSandbox(alice, box),
+          Story.do("record tunnel and mark it down", (state) => {
+            tunnelId = state.getLinkedHost(box).tunnelId!;
+            const tunnel = state.ctx.cloudflare.tunnels.get(tunnelId)!;
+            tunnel.status = "down";
+            tunnel.connsInactiveAt = START;
+          }),
+          Story.advance("4 days"),
+          Story.cron(),
+          Story.expect("unrecoverable sandbox tunnel is not released by the sweep", (state) => {
+            expect(state.ctx.cloudflare.tunnels.get(tunnelId)?.deletedAt).toBeNull();
+          }),
+          expectSandboxLinkStatus(box, true),
+          releaseAsSandbox(box),
+          expectSandboxLinkStatus(box, false),
+        ),
+      );
+    },
+  );
+
+  it.effect("paginates past awake idle sandboxes without wiping their connectorToken", () => {
+    const story = Story.make({
+      name: "stale-sandbox-links-pagination",
+      startTime: START,
+      config: {
+        ...serviceLinkConfig,
+        sandboxLinkCleanupMode: "enabled",
+      },
+    });
+    const alice = Story.User.ref("user_sandbox_pagination");
+    const awakeBoxes = Array.from({ length: 10 }, (_, index) =>
+      Story.Host.ref(`env-sbx-awake-${String(index).padStart(2, "0")}`, {
+        label: `sbx-awake-${index}`,
+      }),
+    );
+    const sleeping = Story.Host.ref("env-sbx-behind-awake", { label: "sbx-behind-awake" });
+    let sleepingTunnelId = "";
+
+    return withClerkUser(
+      alice.userId,
+      story(
+        Story.User.exists(alice),
+        Story.do("raise tunnel limit for pagination fixture", ({ ctx }) =>
+          Effect.promise(() =>
+            ctx.db.insert(RelaySchema.relayManagedTunnelLimits).values({
+              userId: alice.userId,
+              maxTunnels: 20,
+              createdAt: START,
+              updatedAt: START,
+            }),
+          ),
+        ),
+        ...awakeBoxes.flatMap((box) => [
+          linkAsSandbox(alice, box),
+          Story.Host.registerRecovery(box),
+        ]),
+        Story.advance("1 minute"),
+        linkAsSandbox(alice, sleeping),
+        Story.Host.registerRecovery(sleeping),
+        Story.do("mark awake tunnels healthy and sleeping tunnel down", (state) => {
+          for (const box of awakeBoxes) {
+            const id = state.getLinkedHost(box).tunnelId!;
+            const tunnel = state.ctx.cloudflare.tunnels.get(id)!;
+            tunnel.status = "healthy";
+            tunnel.connsInactiveAt = null;
+          }
+          sleepingTunnelId = state.getLinkedHost(sleeping).tunnelId!;
+          const tunnel = state.ctx.cloudflare.tunnels.get(sleepingTunnelId)!;
+          tunnel.status = "down";
+          tunnel.connsInactiveAt = START;
+        }),
+        Story.advance("4 days"),
+        Story.do("sweep releases the sleeping sandbox behind 10 awake ones", ({ ctx }) =>
+          ctx.run(StaleSandboxLinks.StaleSandboxLinks.use((sweeper) => sweeper.sweep)).pipe(
+            Effect.map((result) => {
+              expect(result.kept).toBe(10);
+              expect(result.releasedTunnels).toBe(1);
+            }),
+          ),
+        ),
+        Story.expect(
+          "awake sandboxes keep their connectorToken and sleeping sandbox tunnel is deleted",
+          (state) =>
+            Effect.gen(function* () {
+              expect(state.ctx.cloudflare.tunnels.get(sleepingTunnelId)?.deletedAt).not.toBeNull();
+              const allocations = yield* Effect.promise(() =>
+                state.ctx.db
+                  .select({
+                    environmentId: RelaySchema.relayManagedEndpointAllocations.environmentId,
+                    connectorToken: RelaySchema.relayManagedEndpointAllocations.connectorToken,
+                    tunnelReleasedAt: RelaySchema.relayManagedEndpointAllocations.tunnelReleasedAt,
+                  })
+                  .from(RelaySchema.relayManagedEndpointAllocations)
+                  .where(eq(RelaySchema.relayManagedEndpointAllocations.userId, alice.userId)),
+              );
+              const byEnv = new Map(allocations.map((row) => [row.environmentId, row]));
+              for (const box of awakeBoxes) {
+                expect(byEnv.get(box.id)?.tunnelReleasedAt).toBeNull();
+                expect(byEnv.get(box.id)?.connectorToken).not.toBeNull();
+              }
+              expect(byEnv.get(sleeping.id)?.tunnelReleasedAt).not.toBeNull();
+            }),
+        ),
       ),
     );
   });

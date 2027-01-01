@@ -447,6 +447,18 @@ const make = Effect.gen(function* () {
         allocation,
       });
       const now = yield* DateTime.now;
+      if (allocation !== null && allocation.tunnelReleasedAt !== null) {
+        const traceId = yield* currentTraceId;
+        return {
+          environmentId: link.environmentId,
+          endpoint,
+          status: "offline" as const,
+          checkedAt: DateTime.formatIso(now),
+          error: "Managed endpoint tunnel is released.",
+          offlineReason: "tunnel_released" as const,
+          traceId,
+        };
+      }
       const expiresAt = DateTime.add(now, { minutes: 2 });
       const nonce = yield* random.uuidV4().pipe(
         Effect.mapError(

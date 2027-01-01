@@ -1,5 +1,6 @@
 import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { DesktopSshEnvironmentTargetSchema } from "@t3tools/contracts/ipc";
+import type { SandboxCatalogMetadata } from "@t3tools/contracts/sandbox";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
@@ -60,6 +61,7 @@ export interface ConnectionCatalogEntry {
   readonly alternateRoutes?: ReadonlyArray<ConnectionRoute>;
   readonly enabled: boolean;
   readonly pinned?: boolean;
+  readonly sandbox?: SandboxCatalogMetadata;
   readonly unsupportedReason?: string;
   readonly serverUpdateRequired?: boolean;
 }

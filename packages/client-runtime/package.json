@@ -224,6 +224,7 @@
     "./state/review": "./src/state/review.ts",
     "./state/runtime": "./src/state/runtime.ts",
     "./state/sandbox": "./src/state/sandbox.ts",
+    "./state/sandbox-runtime": "./src/state/sandboxRuntime.ts",
     "./state/sandbox-marks": "./src/state/sandboxMarks.ts",
     "./state/sandbox-plugin-ui": "./src/state/sandboxPluginUi.ts",
     "./state/sandbox-logic": "./src/state/sandboxLogic.ts",

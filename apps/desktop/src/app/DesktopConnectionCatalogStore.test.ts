@@ -410,6 +410,24 @@ describe("DesktopConnectionCatalogStore", () => {
             },
           ],
           disabledEnvironmentIds: ["env-sbx-1", "env-bearer-1", "env-relay-1"],
+          sandboxBindings: [
+            {
+              environmentId: "env-sbx-1",
+              sandbox: {
+                authority: { kind: "host-environment", hostEnvironmentId: "env-host-1" },
+                sandboxName: "sbxctl-10b7",
+                profile: "dev",
+                lifecycle: "asleep",
+              },
+            },
+            {
+              environmentId: "env-relay-1",
+              sandbox: {
+                sandboxName: "relay-box",
+                lifecycle: "awake",
+              },
+            },
+          ],
         });
 
         assert.isTrue(yield* store.set(mixedCatalog));
@@ -460,6 +478,20 @@ describe("DesktopConnectionCatalogStore", () => {
         assert.deepStrictEqual(recovered.credentials, []);
         assert.deepStrictEqual(recovered.remoteDpopTokens, []);
         assert.deepStrictEqual(recovered.disabledEnvironmentIds, [EnvironmentId.make("env-sbx-1")]);
+        assert.deepStrictEqual(recovered.sandboxBindings, [
+          {
+            environmentId: EnvironmentId.make("env-sbx-1"),
+            sandbox: {
+              authority: {
+                kind: "host-environment",
+                hostEnvironmentId: EnvironmentId.make("env-host-1"),
+              },
+              sandboxName: "sbxctl-10b7",
+              profile: "dev",
+              lifecycle: "asleep",
+            },
+          },
+        ]);
 
         const backups = (yield* fileSystem.readDirectory(stateDir)).filter((name) =>
           name.endsWith(".undecryptable"),

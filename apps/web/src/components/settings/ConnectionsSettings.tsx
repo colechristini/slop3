@@ -17,7 +17,7 @@ import { ChevronRightIcon, EllipsisIcon, PencilIcon, PinIcon, PinOffIcon } from 
 import { useAtom, useAtomValue } from "@effect/atom-react";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Atom from "effect/reactivity/Atom";
-import { Fragment, type ReactNode, useState } from "react";
+import { type ReactNode, useState } from "react";
 import { msg, T, useGT, useMessages, Var } from "gt-react";
 import {
   AuthAccessReadScope,
@@ -39,10 +39,15 @@ import {
   settlePromise,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
+import {
+  isSandboxCatalogEntry,
+  isSandboxRelayEnvironment,
+  partitionEnvironmentsForConnectionsList,
+  resolveCatalogSandboxFleetStatus,
+} from "@t3tools/client-runtime/state/sandbox-logic";
 import * as Cause from "effect/Cause";
 import * as Option from "effect/Option";
 
-import { isPinnedSectionBoundary } from "../../hooks/useEnvironmentPin";
 import { isLocalEnvironmentDisabled } from "../../localEnvironment";
 import {
   applyWslEnableSelection,
@@ -133,6 +138,7 @@ import {
   useEnvironment,
   useEnvironments,
   usePrimaryEnvironment,
+  useRelayEnvironmentDiscovery,
 } from "~/state/environments";
 import { localEnvironmentIdAtom } from "~/state/primaryEnvironment";
 import { sandboxEnvironment } from "~/state/sandbox";
@@ -365,7 +371,56 @@ function ConnectionsSettingsContent({
   const listedEnvironments = savedEnvironments.filter(
     (environment) => !isDesktopLocalConnectionTarget(environment.entry.target),
   );
-  const hasPinnedListedEnvironments = listedEnvironments.some((environment) => environment.pinned);
+  const partitionedEnvironments = partitionEnvironmentsForConnectionsList(listedEnvironments, {
+    isPinned: (environment) => environment.pinned,
+    isSandbox: (environment) => isSandboxCatalogEntry(environment.entry),
+    isActiveSandbox: (environment) =>
+      resolveCatalogSandboxFleetStatus({
+        entry: environment.entry,
+        phase: environment.connection.phase,
+        dormant: environment.connection.dormant,
+      }) === "active",
+  });
+  const activeSandboxCount = partitionedEnvironments.sandboxes.filter(
+    (environment) =>
+      resolveCatalogSandboxFleetStatus({
+        entry: environment.entry,
+        phase: environment.connection.phase,
+        dormant: environment.connection.dormant,
+      }) === "active",
+  ).length;
+  const sleepingSandboxCount = partitionedEnvironments.sandboxes.length - activeSandboxCount;
+  const relayDiscovery = useRelayEnvironmentDiscovery();
+  const savedRelayIds = new Set(
+    savedEnvironments
+      .filter((environment) => environment.relayManaged)
+      .map((environment) => environment.environmentId),
+  );
+  const desktopLocalIds = new Set(
+    savedEnvironments
+      .filter((environment) => isDesktopLocalConnectionTarget(environment.entry.target))
+      .map((environment) => environment.environmentId),
+  );
+  const hasUnaddedRelaySandboxes = [...relayDiscovery.environments.values()].some(
+    ({ environment }) =>
+      environment.environmentId !== primaryEnvironmentId &&
+      !desktopLocalIds.has(environment.environmentId) &&
+      !savedRelayIds.has(environment.environmentId) &&
+      isSandboxRelayEnvironment(environment),
+  );
+  const hasUnaddedRelayMachines = [...relayDiscovery.environments.values()].some(
+    ({ environment }) =>
+      environment.environmentId !== primaryEnvironmentId &&
+      !desktopLocalIds.has(environment.environmentId) &&
+      !savedRelayIds.has(environment.environmentId) &&
+      !isSandboxRelayEnvironment(environment),
+  );
+  const hasSandboxesSection =
+    partitionedEnvironments.sandboxes.length > 0 || hasUnaddedRelaySandboxes;
+  const hasMachinesSection =
+    partitionedEnvironments.environments.length > 0 || hasUnaddedRelayMachines;
+  const showMachinesHeading =
+    hasMachinesSection && (partitionedEnvironments.pinned.length > 0 || hasSandboxesSection);
   const savedUpdateStates = useAtomValue(
     environmentUpdateStatesAtom(
       environmentIdsKey(savedEnvironments.map(({ environmentId }) => environmentId)),
@@ -1771,24 +1826,14 @@ This forgets its pairing, credentials, and cached threads here. Switch it off in
           />
         ) : (
           <>
-            {listedEnvironments.map((environment, index) => {
-              const showPinnedHeading = hasPinnedListedEnvironments && index === 0;
-              const showOtherHeading =
-                hasPinnedListedEnvironments &&
-                isPinnedSectionBoundary(listedEnvironments, index, (candidate) => candidate.pinned);
-              return (
-                <Fragment key={environment.environmentId}>
-                  {showPinnedHeading ? (
-                    <div className="bg-muted/20 px-3 py-1.5 text-xs font-medium text-muted-foreground sm:px-4">
-                      <T context="section heading for pinned environments">Pinned</T>
-                    </div>
-                  ) : null}
-                  {showOtherHeading ? (
-                    <div className="bg-muted/20 px-3 py-1.5 text-xs font-medium text-muted-foreground sm:px-4">
-                      <T context="section heading for unpinned environments">Other environments</T>
-                    </div>
-                  ) : null}
+            {partitionedEnvironments.pinned.length > 0 ? (
+              <>
+                <div className="bg-muted/20 px-3 py-1.5 text-xs font-medium text-muted-foreground sm:px-4">
+                  <T context="section heading for pinned environments">Pinned</T>
+                </div>
+                {partitionedEnvironments.pinned.map((environment) => (
                   <SavedBackendListRow
+                    key={environment.environmentId}
                     environment={environment}
                     removingEnvironmentId={removingSavedEnvironmentId}
                     onSetEnabled={handleSetSavedBackendEnabled}
@@ -1796,13 +1841,70 @@ This forgets its pairing, credentials, and cached threads here. Switch it off in
                     onRemove={handleRemoveSavedBackend}
                     onAddRoute={openAddRoute}
                   />
-                </Fragment>
-              );
-            })}
+                ))}
+              </>
+            ) : null}
+            {showMachinesHeading ? (
+              <div className="bg-muted/20 px-3 py-1.5 text-xs font-medium text-muted-foreground sm:px-4">
+                <T context="section heading for non-sandbox environments">Machines</T>
+              </div>
+            ) : null}
+            {partitionedEnvironments.environments.map((environment) => (
+              <SavedBackendListRow
+                key={environment.environmentId}
+                environment={environment}
+                removingEnvironmentId={removingSavedEnvironmentId}
+                onSetEnabled={handleSetSavedBackendEnabled}
+                onSetPinned={handleSetEnvironmentPinned}
+                onRemove={handleRemoveSavedBackend}
+                onAddRoute={openAddRoute}
+              />
+            ))}
             <CloudRemoteEnvironmentRows
+              filter="machines"
               primaryEnvironmentId={primaryEnvironmentId}
               savedEnvironments={savedEnvironments}
+              {...(hasSandboxesSection || partitionedEnvironments.pinned.length > 0
+                ? { empty: null }
+                : {})}
             />
+            {hasSandboxesSection ? (
+              <>
+                <div className="flex items-center justify-between gap-2 bg-muted/20 px-3 py-1.5 text-xs font-medium text-muted-foreground sm:px-4">
+                  <span>
+                    <T context="section heading for sandbox environments">Sandboxes</T>
+                  </span>
+                  {partitionedEnvironments.sandboxes.length > 0 ? (
+                    <span className="font-normal tabular-nums">
+                      {[
+                        ...(activeSandboxCount > 0
+                          ? [gt`${{ count: activeSandboxCount }} active`]
+                          : []),
+                        ...(sleepingSandboxCount > 0
+                          ? [gt`${{ count: sleepingSandboxCount }} sleeping`]
+                          : []),
+                      ].join(" · ")}
+                    </span>
+                  ) : null}
+                </div>
+                {partitionedEnvironments.sandboxes.map((environment) => (
+                  <SavedBackendListRow
+                    key={environment.environmentId}
+                    environment={environment}
+                    removingEnvironmentId={removingSavedEnvironmentId}
+                    onSetEnabled={handleSetSavedBackendEnabled}
+                    onSetPinned={handleSetEnvironmentPinned}
+                    onRemove={handleRemoveSavedBackend}
+                    onAddRoute={openAddRoute}
+                  />
+                ))}
+                <CloudRemoteEnvironmentRows
+                  filter="sandboxes"
+                  primaryEnvironmentId={primaryEnvironmentId}
+                  savedEnvironments={savedEnvironments}
+                />
+              </>
+            ) : null}
           </>
         )}
       </SettingsSection>

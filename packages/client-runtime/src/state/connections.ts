@@ -1,4 +1,5 @@
 import type { EnvironmentId as EnvironmentIdType } from "@t3tools/contracts/baseSchemas";
+import type { SandboxCatalogMetadata } from "@t3tools/contracts/sandbox";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -177,10 +178,24 @@ export function createEnvironmentCatalogAtoms<R, E>(
     scheduler: commandScheduler,
     concurrency: serial,
     execute: (
-      target: Parameters<EnvironmentRegistry.EnvironmentRegistry["Service"]["register"]>[0],
+      input:
+        | Parameters<EnvironmentRegistry.EnvironmentRegistry["Service"]["register"]>[0]
+        | {
+            readonly registration: Parameters<
+              EnvironmentRegistry.EnvironmentRegistry["Service"]["register"]
+            >[0];
+            readonly sandbox?: SandboxCatalogMetadata;
+          },
     ) =>
       EnvironmentRegistry.EnvironmentRegistry.pipe(
-        Effect.flatMap((registry) => registry.register(target)),
+        Effect.flatMap((registry) =>
+          "_tag" in input
+            ? registry.register(input)
+            : registry.register(
+                input.registration,
+                input.sandbox === undefined ? undefined : { sandbox: input.sandbox },
+              ),
+        ),
       ),
   });
   const remove = createRuntimeCommand(runtime, {
@@ -230,6 +245,20 @@ export function createEnvironmentCatalogAtoms<R, E>(
     execute: (input: { readonly environmentId: EnvironmentIdType; readonly pinned: boolean }) =>
       EnvironmentRegistry.EnvironmentRegistry.pipe(
         Effect.flatMap((registry) => registry.setPinned(input.environmentId, input.pinned)),
+      ),
+  });
+  const setSandboxMetadata = createRuntimeCommand(runtime, {
+    label: "environment-catalog:set-sandbox-metadata",
+    scheduler: commandScheduler,
+    concurrency: serial,
+    execute: (input: {
+      readonly environmentId: EnvironmentIdType;
+      readonly sandbox: SandboxCatalogMetadata | null;
+    }) =>
+      EnvironmentRegistry.EnvironmentRegistry.pipe(
+        Effect.flatMap((registry) =>
+          registry.setSandboxMetadata(input.environmentId, input.sandbox),
+        ),
       ),
   });
   const pruneStaleSandboxConnections = createRuntimeCommand(runtime, {
@@ -292,6 +321,7 @@ export function createEnvironmentCatalogAtoms<R, E>(
     checkHttpOrigin,
     setEnabled,
     setPinned,
+    setSandboxMetadata,
     pruneStaleSandboxConnections,
   };
 }

@@ -188,6 +188,7 @@ describe("decodePreferences", () => {
       },
       sandboxNameScript: "latin",
       sandboxConnectionRetentionDays: 7,
+      sandboxControlPlaneUrl: "",
     } as const;
     expect(decodePreferences(encodePreferences(preferences))).toEqual(preferences);
   });

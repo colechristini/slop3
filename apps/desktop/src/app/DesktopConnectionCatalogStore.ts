@@ -12,6 +12,7 @@ import {
 import {
   ConnectionCatalogDocument as RuntimeConnectionCatalogDocument,
   type ConnectionCatalogDocument as RuntimeConnectionCatalogDocumentType,
+  StoredSandboxCatalogEntry,
 } from "@t3tools/client-runtime/platform";
 import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { PersistedSavedEnvironmentRecord } from "@t3tools/contracts/ipc";
@@ -37,6 +38,7 @@ const SshCatalogFallback = Schema.Struct({
   disabledEnvironmentIds: Schema.Array(EnvironmentId).pipe(
     Schema.withDecodingDefaultKey(Effect.succeed([])),
   ),
+  sandboxBindings: Schema.optionalKey(Schema.Array(StoredSandboxCatalogEntry)),
 });
 type SshCatalogFallback = typeof SshCatalogFallback.Type;
 
@@ -454,10 +456,14 @@ export const make = Effect.gen(function* () {
     const disabledEnvironmentIds = decoded.value.disabledEnvironmentIds.filter((id) =>
       sshEnvIds.has(id),
     );
+    const sandboxBindings = (decoded.value.sandboxBindings ?? []).filter((entry) =>
+      sshEnvIds.has(entry.environmentId),
+    );
     return Option.some({
       targets: matchedTargets,
       profiles,
       disabledEnvironmentIds,
+      ...(sandboxBindings.length > 0 ? { sandboxBindings } : {}),
     });
   });
 
@@ -477,6 +483,9 @@ export const make = Effect.gen(function* () {
       remoteDpopTokens: [],
       disabledEnvironmentIds: [...sshFallback.disabledEnvironmentIds],
       pinnedEnvironmentIds: [],
+      ...(sshFallback.sandboxBindings && sshFallback.sandboxBindings.length > 0
+        ? { sandboxBindings: [...sshFallback.sandboxBindings] }
+        : {}),
     };
     const encoded = yield* encodeRuntimeConnectionCatalogDocumentJson(recoveredDocument).pipe(
       Effect.option,

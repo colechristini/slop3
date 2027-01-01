@@ -1,6 +1,7 @@
 import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { OrchestrationV2ConversationMessage } from "@t3tools/contracts/orchestrationV2";
 import type { ThreadContextRecord, UnknownContextRecord } from "@t3tools/contracts/composerContext";
+import { isControlPlaneSandboxHost } from "@t3tools/client-runtime/state/sandbox-logic";
 import { collectComposerContextReferences } from "@t3tools/shared/composerContextReferences";
 import * as Option from "effect/Option";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
@@ -174,7 +175,14 @@ export async function resolveSharedThreadContextsForEnvironment(input: {
   const sharedVolumeEnvIds = new Set<EnvironmentId>();
   const sbxSessionsQueryEnvIds: Array<EnvironmentId> = [];
   const pushSbxQueryEnv = (envId: EnvironmentId | null | undefined) => {
-    if (!envId || !isConnected(envId) || sbxSessionsQueryEnvIds.includes(envId)) return;
+    if (
+      !envId ||
+      isControlPlaneSandboxHost(envId) ||
+      !isConnected(envId) ||
+      sbxSessionsQueryEnvIds.includes(envId)
+    ) {
+      return;
+    }
     sbxSessionsQueryEnvIds.push(envId);
   };
   if (targetServerConfig?.sharedSessions?.enabled === true) {

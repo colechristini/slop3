@@ -30,6 +30,7 @@ export interface EnvironmentConnectionPresentation {
    */
   readonly awaitingApproval?: true;
   readonly signInMissing?: true;
+  readonly dormant?: true;
 }
 
 /**
@@ -84,6 +85,13 @@ export function presentConnectionState(
     case "connected":
       return { phase: "connected", error: null, traceId: null };
     case "backoff":
+      if (state.dormant === true) {
+        return {
+          phase: "available",
+          ...failureError(state.lastFailure),
+          dormant: true as const,
+        };
+      }
       return {
         phase: "reconnecting",
         ...failureError(state.lastFailure),

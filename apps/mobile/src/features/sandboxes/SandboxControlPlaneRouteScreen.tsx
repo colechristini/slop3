@@ -94,11 +94,9 @@ export function SandboxControlPlaneRouteScreen() {
         contentContainerClassName="gap-5 px-5 pt-4"
         contentContainerStyle={{ paddingBottom: Math.max(insets.bottom, 18) + 18 }}
       >
-        <SettingsSection
-          footer={gt`The address of an sbxctl control plane. When set and signed in, this device asks it directly to list, make and wake sandboxes, so no computer needs to be online; each one you make appears in your ${{ connect: "S3 Connect" }} environments.`}
-        >
+        <SettingsSection>
           <TextFieldRow
-            label={gt`Address`}
+            label={gt`sbxctl control plane URL`}
             value={draft ?? saved ?? ""}
             onChange={setDraft}
             onEndEditing={() => void commit()}
@@ -112,10 +110,7 @@ export function SandboxControlPlaneRouteScreen() {
         {saved !== null ? <ControlPlaneAccountSection /> : null}
 
         {saved !== null ? (
-          <SettingsSection
-            title={gt`Profiles`}
-            footer={gt`Open a profile to see and change your own settings for it. They are kept by the control plane, so they follow you to every device.`}
-          >
+          <SettingsSection title={gt`Profiles`}>
             {status.error ? (
               <Text className="p-4 text-base text-danger-foreground">{status.error}</Text>
             ) : hostId === null ? (
@@ -130,7 +125,7 @@ export function SandboxControlPlaneRouteScreen() {
               <>
                 {status.data.profiles.length === 0 ? (
                   <Text className="p-4 text-base text-foreground-muted">
-                    {status.data.error ?? gt`This control plane has no profiles yet.`}
+                    {status.data.error ?? gt`No profiles yet.`}
                   </Text>
                 ) : (
                   status.data.profiles.map((profile) => (
@@ -189,7 +184,7 @@ function SandboxConnectionRetentionSection() {
       : [...RETENTION_DAY_CHOICES, retentionDays].sort((a, b) => a - b);
   return (
     <SettingsSection
-      footer={gt`Removes sandbox connections saved on this device that have not been used for this long. Pinned and connected ones stay.`}
+      footer={gt`Drop unused sandbox connections on this device after this long. Chats and pinned sandboxes stay.`}
     >
       <MenuSelectRow
         label={gt`Remove old connections`}
@@ -478,11 +473,9 @@ function ControlPlaneTeamSection({ hostId }: { readonly hostId: EnvironmentId })
   return (
     <SettingsSection
       title={gt`Team`}
-      footer={
-        data.allowDomain
-          ? gt`Who may sign in to this control plane (plus everyone at ${{ domain: data.allowDomain }}).`
-          : gt`Who may sign in to this control plane.`
-      }
+      {...(data.allowDomain
+        ? { footer: gt`Anyone at ${{ domain: data.allowDomain }} can also sign in.` }
+        : {})}
     >
       {data.members.map((member, index) => {
         const editable = data.admin && member.from === "control plane";
@@ -616,15 +609,15 @@ function ControlPlaneAccountSection() {
   };
   const state = AsyncResult.isSuccess(account) ? account.value : null;
   const signedIn = state?.signedIn === true;
+  const accountFooter =
+    failure ??
+    (code !== null
+      ? gt`Approve the sign-in in your browser. It should show the code ${{ code }}.`
+      : undefined);
   return (
     <SettingsSection
       title={gt`Account`}
-      footer={
-        failure ??
-        (code === null
-          ? gt`Sign in at the control plane's sign-in page. Your sandboxes there are yours on every device.`
-          : gt`Approve the sign-in in your browser. It should show the code ${{ code }}.`)
-      }
+      {...(accountFooter !== undefined ? { footer: accountFooter } : {})}
     >
       {signedIn ? (
         <SettingsRow
@@ -687,7 +680,6 @@ export function SandboxProfileRouteScreen({
   const hasDefaultOverride = defaultProfileOverride === profile;
   const all = settings.data?.settings ?? [];
   const stored = settings.data?.stored === true;
-  const isAdmin = settings.data?.admin === true;
   const yours = all.filter((setting) => settingScope(setting) === "yours");
   // Settings changed on the control plane first, then the rest.
   const team = all
@@ -744,10 +736,7 @@ export function SandboxProfileRouteScreen({
         contentContainerClassName="gap-5 px-5 pt-4"
         contentContainerStyle={{ paddingBottom: Math.max(insets.bottom, 18) + 18 }}
       >
-        <SettingsSection
-          title={gt`Your settings`}
-          footer={gt`Kept by the control plane for you alone, on every device you use.`}
-        >
+        <SettingsSection title={gt`Personal`} footer={gt`Shared across devices.`}>
           {settings.error ? (
             <Text className="p-4 text-base text-danger-foreground">{settings.error}</Text>
           ) : hostId === null ? (
@@ -779,18 +768,8 @@ export function SandboxProfileRouteScreen({
         </SettingsSection>
         {hostId !== null && team.length > 0 ? (
           <SettingsSection
-            title={
-              stored
-                ? isAdmin
-                  ? gt`Profile (you are an admin)`
-                  : gt`Profile`
-                : gt`Team (you are an admin)`
-            }
-            footer={
-              stored
-                ? gt`A change here updates this profile for everyone, from their next sandbox on. Reset restores the control plane's defaults.`
-                : gt`A change here applies to everyone who uses this profile, from their next sandbox on. Reset puts back what the profile's config file says.`
-            }
+            title={gt`Shared`}
+            footer={gt`Applies to everyone on their next sandbox.`}
           >
             {team.map((setting, index) => (
               <ProfileSettingRow
@@ -888,18 +867,6 @@ function ProfileSettingRow(props: {
   const value = settingValueText(setting.value);
   // What can be taken back out: a value of the person's own, or one kept on the control plane.
   const resettable = props.scope === "yours" ? setting.from === "yours" : isTeamKept(setting);
-  const source =
-    props.scope === "yours"
-      ? setting.from === "yours"
-        ? gt`yours`
-        : setting.from
-      : isTeamKept(setting)
-        ? props.stored
-          ? gt`profile`
-          : gt`changed`
-        : props.stored
-          ? gt`default`
-          : gt`file`;
 
   const save = async (next: string | null) => {
     const result = await setProfileSetting({
@@ -930,8 +897,6 @@ function ProfileSettingRow(props: {
         </Text>
         <Text className="text-sm text-foreground-muted" numberOfLines={2}>
           {value.length > 0 ? value : gt`Not set`}
-          {" · "}
-          {source}
         </Text>
         {setting.about ? (
           <Text className="text-sm text-foreground-muted">{setting.about}</Text>

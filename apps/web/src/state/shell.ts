@@ -81,6 +81,9 @@ export const allEnvironmentShellsBootstrappedAtom = Atom.make((get) => {
       get(environmentCatalog.stateAtom(environmentId)),
       () => AVAILABLE_CONNECTION_STATE,
     );
+    if (connection.dormant === true) {
+      continue;
+    }
     // An enabled environment only reads as available until its supervisor publishes.
     if (
       connection.phase === "available" ||

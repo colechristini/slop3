@@ -1,7 +1,7 @@
 import { msg } from "gt-i18n";
 import { MarkedText, messageFromError, translatableMessage } from "../errors/translatable.ts";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
-import type { RelayHostRequest } from "@t3tools/contracts/relay";
+import type { RelayClientEnvironmentRecord, RelayHostRequest } from "@t3tools/contracts/relay";
 import { hostKeyThumbprint, hostRequestCode } from "@t3tools/shared/hostRequest";
 import { decodeRelayJwt } from "@t3tools/shared/relayJwt";
 import * as Cause from "effect/Cause";
@@ -29,6 +29,14 @@ const CLERK_TOKEN_EXPIRY_SKEW_MS = 5_000;
 const CLERK_TOKEN_READ_TIMEOUT_MS = 4_000;
 const CLERK_TOKEN_READ_ATTEMPTS = 3;
 const isManagedRelayRequestFailedError = Schema.is(ManagedRelay.ManagedRelayRequestFailedError);
+
+export function countsTowardManagedTunnelLimit(
+  environment: Pick<RelayClientEnvironmentRecord, "endpoint" | "tunnelReleased">,
+): boolean {
+  return (
+    environment.endpoint.providerKind === "cloudflare_tunnel" && environment.tunnelReleased !== true
+  );
+}
 
 export interface ManagedRelaySession {
   readonly accountId: string;

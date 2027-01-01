@@ -22,6 +22,7 @@ import {
 } from "../connection/presentation.ts";
 import { type EnvironmentCatalogState, enabledEnvironmentIds } from "./connections.ts";
 import { hasRelayRoute } from "../connection/routes.ts";
+import { resolveCatalogSandboxFleetStatus, type SandboxFleetStatus } from "./sandboxLogic.ts";
 
 function mapsEqual<K, V>(left: ReadonlyMap<K, V>, right: ReadonlyMap<K, V>): boolean {
   if (left.size !== right.size) {
@@ -82,7 +83,8 @@ function sameConnection(
     left.phase === right.phase &&
     left.error === right.error &&
     left.traceId === right.traceId &&
-    left.signInMissing === right.signInMissing
+    left.signInMissing === right.signInMissing &&
+    left.dormant === right.dormant
   );
 }
 
@@ -138,7 +140,9 @@ export function createEnvironmentPresentationAtoms<E>(input: {
         entry.unsupportedReason !== undefined
           ? { phase: "unsupported", error: entry.unsupportedReason, traceId: null }
           : state === AVAILABLE_CONNECTION_STATE && entry.enabled
-            ? { phase: "connecting", error: null, traceId: null }
+            ? entry.sandbox?.lifecycle === "asleep" || entry.sandbox?.lifecycle === "deleted"
+              ? { phase: "available", error: null, traceId: null, dormant: true }
+              : { phase: "connecting", error: null, traceId: null }
             : presentConnectionState(state);
       const next = {
         entry,
@@ -275,12 +279,19 @@ export interface EnvironmentConnectionSummary {
    */
   readonly isExpectedOffline?: boolean;
   readonly awaitingApproval?: true;
+  readonly sandboxStatus?: SandboxFleetStatus | null;
+  readonly sandboxLifecycle?: "awake" | "asleep" | "deleted" | null;
 }
 
 export function projectEnvironmentConnectionSummary(
   environmentId: EnvironmentId,
   environment: EnvironmentPresentation,
 ): EnvironmentConnectionSummary {
+  const sandboxStatus = resolveCatalogSandboxFleetStatus({
+    entry: environment.entry,
+    phase: environment.connection.phase,
+    dormant: environment.connection.dormant,
+  });
   return {
     environmentId,
     environmentLabel: environment.entry.target.label,
@@ -296,10 +307,19 @@ export function projectEnvironmentConnectionSummary(
     connectionErrorTraceId: environment.connection.traceId,
     isExpectedOffline: isExpectedOffline(environment),
     ...(environment.connection.awaitingApproval ? { awaitingApproval: true } : {}),
+    sandboxStatus,
+    sandboxLifecycle: environment.entry.sandbox?.lifecycle ?? null,
   };
 }
 
 function isExpectedOffline(environment: EnvironmentPresentation): boolean {
+  if (
+    environment.connection.dormant === true ||
+    environment.entry.sandbox?.lifecycle === "asleep" ||
+    environment.entry.sandbox?.lifecycle === "deleted"
+  ) {
+    return true;
+  }
   return (
     environment.serverConfig?.environment.alwaysOn === false &&
     (environment.connection.phase === "connecting" ||
@@ -363,7 +383,9 @@ export function createEnvironmentSummaryAtoms(input: {
         previous.connectionError === next.connectionError &&
         previous.connectionErrorTraceId === next.connectionErrorTraceId &&
         previous.awaitingApproval === next.awaitingApproval &&
-        previous.isExpectedOffline === next.isExpectedOffline
+        previous.isExpectedOffline === next.isExpectedOffline &&
+        previous.sandboxStatus === next.sandboxStatus &&
+        previous.sandboxLifecycle === next.sandboxLifecycle
       )
         return previous;
       return next;

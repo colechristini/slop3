@@ -29,15 +29,15 @@ import { isControlPlaneSandboxHost } from "../../state/sandbox-host";
 import { useEnvironmentScope } from "../../state/session";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { useSelectWorkspaceDetail } from "../layout/workspace/useSelectWorkspaceDetail";
-import { useSandboxPreferences } from "./useSandboxHost";
 
 /** Which saved environment reaches each sandbox, and whether it is connected right now. */
 export function useSandboxConnections() {
   const entries = useAtomValue(environmentCatalog.catalogValueAtom).entries;
   const { presentationById } = useEnvironments();
-  const { sandboxEnvironments } = useSandboxPreferences();
-  return (sandbox: Pick<SandboxEntry, "name" | "sshHost" | "s3EnvironmentId">) => {
-    const environmentId = findSandboxEnvironmentId({ sandbox, entries, sandboxEnvironments });
+  return (
+    sandbox: Pick<SandboxEntry, "name" | "sshHost" | "environmentId" | "s3EnvironmentId">,
+  ) => {
+    const environmentId = findSandboxEnvironmentId({ sandbox, entries });
     return {
       environmentId,
       connected:

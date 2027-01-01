@@ -158,4 +158,21 @@ describe("connection presentation", () => {
     );
     expect(connectionStatusTitle(awaitingApproval)).toBe("Waiting for approval");
   });
+
+  it("presents dormant backoff sandboxes as available and dormant instead of reconnecting", () => {
+    expect(
+      presentConnectionState(
+        supervisorState({
+          phase: "backoff",
+          attempt: 0,
+          dormant: true,
+        }),
+      ),
+    ).toEqual({
+      phase: "available",
+      error: null,
+      traceId: null,
+      dormant: true,
+    });
+  });
 });

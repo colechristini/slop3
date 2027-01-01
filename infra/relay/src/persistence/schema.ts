@@ -7,6 +7,7 @@ import type {
   RelayHostRequestReported,
   RelayHostRequestStatus,
   RelayManagedEndpointOrigin,
+  RelaySandboxLinkMetadata,
 } from "@t3tools/contracts/relay";
 import {
   bigint,
@@ -81,12 +82,13 @@ export const relayEnvironmentLinks = pgTable(
     managedTunnelsEnabled: boolean("managed_tunnels_enabled").notNull().default(false),
     holdWebhooksWhileOffline: boolean("hold_webhooks_while_offline").notNull().default(false),
     createdByDeviceId: varchar("created_by_device_id", { length: 191 }),
-    // `sandbox` when an sbxctl control plane made the link (auth/ServiceLink.ts); only those
-    // are unlinked once unused (environments/StaleSandboxLinks.ts).
+    // `sandbox` when an sbxctl control plane made the link (auth/ServiceLink.ts); idle ones
+    // release their tunnel first and are only revoked after the dormant window.
     linkKind: varchar("link_kind", { length: 16 })
       .notNull()
       .default("manual")
       .$type<RelayEnvironmentLinkKind>(),
+    sandboxMetadataJson: jsonb("sandbox_metadata_json").$type<RelaySandboxLinkMetadata>(),
     // Last link, successful connect or applied publish, written at most hourly.
     lastUsedAt: varchar("last_used_at", { length: 64 }),
     revokedAt: varchar("revoked_at", { length: 64 }),

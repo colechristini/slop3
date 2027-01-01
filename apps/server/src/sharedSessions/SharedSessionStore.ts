@@ -113,6 +113,7 @@ interface KnowledgeIndexEntry {
   readonly person: string;
   readonly updatedAt: string;
   readonly file: string;
+  readonly environmentId?: string;
   readonly repo?: string;
   readonly branch?: string;
   readonly commit?: string;
@@ -302,6 +303,8 @@ function parseKnowledgeEntry(raw: unknown): KnowledgeIndexEntry | null {
   const id = stringField(obj, "id").trim();
   if (!id) return null;
   const title = stringField(obj, "title").trim() || id;
+  const environmentId =
+    optionalStringField(obj, "environmentId") ?? optionalStringField(obj, "s3EnvironmentId");
   const repo = optionalStringField(obj, "repo");
   const branch = optionalStringField(obj, "branch");
   const commit = optionalStringField(obj, "commit");
@@ -313,6 +316,7 @@ function parseKnowledgeEntry(raw: unknown): KnowledgeIndexEntry | null {
     person: stringField(obj, "person"),
     updatedAt: stringField(obj, "updatedAt"),
     file: stringField(obj, "file"),
+    ...(environmentId ? { environmentId } : {}),
     ...(repo ? { repo } : {}),
     ...(branch ? { branch } : {}),
     ...(commit ? { commit } : {}),
@@ -325,6 +329,8 @@ function parseStoredSession(raw: unknown): SandboxStoredSession | null {
   const id = stringField(obj, "id").trim();
   if (!id) return null;
   const title = stringField(obj, "title").trim() || id;
+  const environmentId =
+    optionalStringField(obj, "environmentId") ?? optionalStringField(obj, "s3EnvironmentId");
   const repo = optionalStringField(obj, "repo");
   const branch = optionalStringField(obj, "branch");
   const commit = optionalStringField(obj, "commit");
@@ -336,6 +342,7 @@ function parseStoredSession(raw: unknown): SandboxStoredSession | null {
     sandbox: stringField(obj, "sandbox"),
     person: stringField(obj, "person"),
     updatedAt: stringField(obj, "updatedAt"),
+    ...(environmentId ? { environmentId } : {}),
     ...(repo ? { repo } : {}),
     ...(branch ? { branch } : {}),
     ...(commit ? { commit } : {}),
@@ -351,6 +358,7 @@ function toStoredSession(entry: KnowledgeIndexEntry, snippet?: string): SandboxS
     sandbox: entry.sandbox,
     person: entry.person,
     updatedAt: entry.updatedAt,
+    ...(entry.environmentId ? { environmentId: entry.environmentId } : {}),
     ...(entry.repo ? { repo: entry.repo } : {}),
     ...(entry.branch ? { branch: entry.branch } : {}),
     ...(entry.commit ? { commit: entry.commit } : {}),
@@ -480,8 +488,13 @@ function formatKnowledgeReadResult(
   maxChars: number,
 ): OrchestratorMcpThreadReadResult {
   const threadId = ThreadIdSchema.make(session.id);
+  const canonicalEnvId = session.environmentId?.trim();
   const envId = EnvironmentIdSchema.make(
-    session.sandbox ? `sbx-session:${session.sandbox}` : "sbx-session",
+    canonicalEnvId && canonicalEnvId.length > 0
+      ? canonicalEnvId
+      : session.sandbox
+        ? `sbx-session:${session.sandbox}`
+        : "sbx-session",
   );
   const timestamp = IsoDateTime.make(
     session.updatedAt && Number.isFinite(Date.parse(session.updatedAt))

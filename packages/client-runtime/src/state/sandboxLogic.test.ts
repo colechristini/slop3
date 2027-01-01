@@ -15,8 +15,8 @@ import {
   SshConnectionTarget,
 } from "../connection/model.ts";
 import {
-  collectMatchedSandboxEnvironmentIds,
   collectSandboxProviders,
+  doesAuthorityOwnCatalogEntry,
   extractSandboxNameFromCatalogEntry,
   findCatalogEnvironmentForSandboxConnection,
   findMatchingSandboxEnvironmentIds,
@@ -26,15 +26,19 @@ import {
   isSandboxCatalogEntry,
   isSandboxCreatedByT3,
   isSandboxOwnedByUser,
+  isSandboxRelayEnvironment,
   matchSandboxConnectedEnvironment,
   matchesSandboxOwner,
+  partitionEnvironmentsForConnectionsList,
   partitionSandboxesByStatus,
   partitionT3Sandboxes,
   rankSandboxesForProject,
+  reconcileSandboxAuthorityStatus,
+  resolveCatalogSandboxFleetStatus,
   resolveCurrentOwnerLabel,
   resolveEffectiveDefaultProfile,
+  resolveRelaySandboxFleetStatus,
   sandboxNameProblem,
-  shouldRefreshSandboxStatusOnDisconnect,
   summarizeSandboxUsage,
 } from "./sandboxLogic.ts";
 import { mergeSandboxMarks, partitionVisibleSandboxPlugins } from "./sandboxMarks.ts";
@@ -307,22 +311,6 @@ describe("findSandboxEntryForEnvironment and collectMatchedSandboxEnvironmentIds
       }),
     ).toBeNull();
   });
-
-  it("collects matched sandbox environment IDs including disabled s3EnvironmentId entries and excluding host/primary", () => {
-    const sandboxes = [
-      { name: "api-fix", sshHost: null, s3EnvironmentId: relayEnv },
-      { name: "sleepy-box", sshHost: null, s3EnvironmentId: disabledRelayEnv },
-      { name: "host-box", sshHost: null, s3EnvironmentId: hostEnv },
-      { name: "primary-box", sshHost: null, s3EnvironmentId: primaryEnv },
-    ];
-    expect(
-      collectMatchedSandboxEnvironmentIds({
-        sandboxes,
-        catalogEntries: entries,
-        hostEnvironmentId: hostEnv,
-      }),
-    ).toEqual([relayEnv, disabledRelayEnv]);
-  });
 });
 
 function profileInfo(name: string, isDefault = false): SandboxProfileInfo {
@@ -383,81 +371,6 @@ describe("isSandboxCreatedByT3 and partitionT3Sandboxes", () => {
     const partitioned = partitionT3Sandboxes(sandboxes, (sandbox) => sandbox.name === "chat-box");
     expect(partitioned.t3Sandboxes.map((sandbox) => sandbox.name)).toEqual(["t3-box", "chat-box"]);
     expect(partitioned.otherSandboxes.map((sandbox) => sandbox.name)).toEqual(["teammate-box"]);
-  });
-});
-
-describe("shouldRefreshSandboxStatusOnDisconnect", () => {
-  it("refreshes stale awake/unknown status when a sandbox disconnects without an SSH asleep error", () => {
-    expect(
-      shouldRefreshSandboxStatusOnDisconnect({
-        sandboxStatus: "awake",
-        connectionPhase: "reconnecting",
-        connectionError:
-          "Relay could not reach the environment endpoint (endpoint_request_failed).",
-      }),
-    ).toBe(true);
-    expect(
-      shouldRefreshSandboxStatusOnDisconnect({
-        sandboxStatus: null,
-        connectionPhase: "error",
-        connectionError: null,
-      }),
-    ).toBe(true);
-  });
-
-  it("skips refresh when connected, connecting, offline, or already asleep/waking", () => {
-    expect(
-      shouldRefreshSandboxStatusOnDisconnect({
-        sandboxStatus: "awake",
-        connectionPhase: "connected",
-        connectionError: null,
-      }),
-    ).toBe(false);
-    expect(
-      shouldRefreshSandboxStatusOnDisconnect({
-        sandboxStatus: "awake",
-        connectionPhase: "connecting",
-        connectionError: null,
-      }),
-    ).toBe(false);
-    expect(
-      shouldRefreshSandboxStatusOnDisconnect({
-        sandboxStatus: "awake",
-        connectionPhase: "offline",
-        connectionError: null,
-      }),
-    ).toBe(false);
-    expect(
-      shouldRefreshSandboxStatusOnDisconnect({
-        sandboxStatus: "asleep",
-        connectionPhase: "reconnecting",
-        connectionError: "endpoint_request_failed",
-      }),
-    ).toBe(false);
-    expect(
-      shouldRefreshSandboxStatusOnDisconnect({
-        sandboxStatus: "waking",
-        connectionPhase: "reconnecting",
-        connectionError: null,
-      }),
-    ).toBe(false);
-  });
-
-  it("still refreshes on explicit SSH asleep or deleted error hints", () => {
-    expect(
-      shouldRefreshSandboxStatusOnDisconnect({
-        sandboxStatus: "waking",
-        connectionPhase: "available",
-        connectionError: "Sandbox sbxctl-3648 is asleep",
-      }),
-    ).toBe(true);
-    expect(
-      shouldRefreshSandboxStatusOnDisconnect({
-        sandboxStatus: "asleep",
-        connectionPhase: "error",
-        connectionError: "No sandbox named sbxctl-3648",
-      }),
-    ).toBe(true);
   });
 });
 
@@ -643,12 +556,6 @@ describe("sbx naming scheme matching", () => {
         catalogEntries: new Map([[pairedEnv, prefixedBare]]),
       })?.name,
     ).toBe("sbx-infra-a1b2");
-    expect(
-      collectMatchedSandboxEnvironmentIds({
-        sandboxes: [{ name: "sbx-infra-a1b2", sshHost: null, s3EnvironmentId: null }],
-        catalogEntries: new Map([[pairedEnv, prefixedBare]]),
-      }),
-    ).toEqual([pairedEnv]);
     expect(formatSandboxDisplayLabel("sbx-sbx-infra-a1b2")).toBe("sbx-infra-a1b2");
   });
 });
@@ -802,5 +709,342 @@ describe("inheritedSandboxServerSettingsPatch", () => {
         sandbox: on,
       }),
     ).toBeNull();
+  });
+});
+
+describe("reconcileSandboxAuthorityStatus", () => {
+  const laptopA = EnvironmentId.make("host-laptop-a");
+  const desktopB = EnvironmentId.make("host-desktop-b");
+  const laptopASbx = EnvironmentId.make("env-laptop-a-sbx");
+  const desktopBSbx = EnvironmentId.make("env-desktop-b-sbx");
+  const cpSbx = EnvironmentId.make("env-cp-sbx");
+  const legacySbx = EnvironmentId.make("env-legacy-sbx");
+
+  it("scopes deletion strictly to the reporting authority and matches canonical environmentId", () => {
+    const entries = new Map<EnvironmentId, ConnectionCatalogEntry>([
+      [
+        laptopASbx,
+        {
+          ...relayEntry("peaceful-falcon"),
+          target: new RelayConnectionTarget({
+            environmentId: laptopASbx,
+            label: "peaceful-falcon",
+          }),
+          sandbox: {
+            authority: { kind: "host-environment", hostEnvironmentId: laptopA },
+            sandboxName: "peaceful-falcon",
+            profile: "dev",
+            lifecycle: "asleep",
+          },
+        },
+      ],
+      [
+        desktopBSbx,
+        {
+          ...relayEntry("busy-badger"),
+          target: new RelayConnectionTarget({
+            environmentId: desktopBSbx,
+            label: "busy-badger",
+          }),
+          sandbox: {
+            authority: { kind: "host-environment", hostEnvironmentId: desktopB },
+            sandboxName: "busy-badger",
+            profile: "dev",
+            lifecycle: "awake",
+          },
+        },
+      ],
+      [
+        cpSbx,
+        {
+          ...relayEntry("cloud-otter"),
+          target: new RelayConnectionTarget({
+            environmentId: cpSbx,
+            label: "cloud-otter",
+          }),
+          sandbox: {
+            authority: { kind: "control-plane", url: "https://sbx.example.com/" },
+            sandboxName: "cloud-otter",
+            lifecycle: "asleep",
+          },
+        },
+      ],
+      [
+        legacySbx,
+        {
+          ...relayEntry("sbx-legacy-box"),
+          target: new RelayConnectionTarget({
+            environmentId: legacySbx,
+            label: "sbx-legacy-box",
+          }),
+        },
+      ],
+    ]);
+
+    expect(
+      doesAuthorityOwnCatalogEntry(entries.get(laptopASbx)!, {
+        kind: "host-environment",
+        hostEnvironmentId: desktopB,
+      }),
+    ).toBe(false);
+    expect(
+      doesAuthorityOwnCatalogEntry(entries.get(cpSbx)!, {
+        kind: "control-plane",
+        url: "https://sbx.example.com",
+      }),
+    ).toBe(true);
+
+    const reconciled = reconcileSandboxAuthorityStatus({
+      authority: { kind: "host-environment", hostEnvironmentId: desktopB },
+      catalogEntries: entries,
+      status: {
+        available: true,
+        sbxPath: "/usr/bin/sbx",
+        defaultProfile: "dev",
+        profiles: [],
+        sandboxes: [
+          {
+            name: "legacy-box",
+            profile: "dev",
+            status: "asleep",
+            since: null,
+            owner: null,
+            repo: "acme/app",
+            branch: "main",
+            kind: null,
+            sshHost: null,
+            hasT3Plugin: false,
+            hasSshPlugin: false,
+            hasS3Plugin: true,
+            environmentId: legacySbx,
+            sleepThreads: [{ threadId: "t-1", status: "paused" }],
+          },
+        ],
+        error: null,
+      },
+    });
+
+    // Desktop B marks only its own missing sandbox deleted, never Laptop A's or control plane's.
+    expect(reconciled.deletedEnvironmentIds).toEqual([desktopBSbx]);
+    expect(reconciled.deletedMetadataById.get(desktopBSbx)?.lifecycle).toBe("deleted");
+    // Unscoped legacy sandbox seen live on Desktop B is stamped with Desktop B's authority.
+    expect(reconciled.metadataUpdates).toEqual([
+      {
+        environmentId: legacySbx,
+        sandbox: {
+          authority: { kind: "host-environment", hostEnvironmentId: desktopB },
+          sandboxName: "legacy-box",
+          profile: "dev",
+          repo: "acme/app",
+          lifecycle: "asleep",
+          sleepThreads: [{ threadId: "t-1", status: "paused" }],
+        },
+      },
+    ]);
+  });
+
+  it("never lets a host delete unscoped entries and isolates same-name bindings by authority and profile", () => {
+    const laptopA = EnvironmentId.make("env-laptop-a");
+    const desktopB = EnvironmentId.make("env-desktop-b");
+    const unscopedId = EnvironmentId.make("env-unscoped");
+    const devAId = EnvironmentId.make("env-dev-a");
+    const prodAId = EnvironmentId.make("env-prod-a");
+
+    const entries = new Map<EnvironmentId, ConnectionCatalogEntry>([
+      [
+        unscopedId,
+        {
+          ...relayEntry("legacy-unscoped"),
+          target: new RelayConnectionTarget({
+            environmentId: unscopedId,
+            label: "legacy-unscoped",
+          }),
+          sandbox: {
+            sandboxName: "legacy-unscoped",
+            lifecycle: "asleep",
+          },
+        },
+      ],
+      [
+        devAId,
+        {
+          ...relayEntry("dev"),
+          target: new RelayConnectionTarget({
+            environmentId: devAId,
+            label: "dev",
+          }),
+          sandbox: {
+            authority: { kind: "host-environment", hostEnvironmentId: laptopA },
+            sandboxName: "dev",
+            profile: "alpha",
+            lifecycle: "awake",
+          },
+        },
+      ],
+      [
+        prodAId,
+        {
+          ...relayEntry("dev"),
+          target: new RelayConnectionTarget({
+            environmentId: prodAId,
+            label: "dev",
+          }),
+          sandbox: {
+            authority: { kind: "host-environment", hostEnvironmentId: laptopA },
+            sandboxName: "dev",
+            profile: "beta",
+            lifecycle: "awake",
+          },
+        },
+      ],
+    ]);
+
+    expect(
+      doesAuthorityOwnCatalogEntry(entries.get(unscopedId)!, {
+        kind: "host-environment",
+        hostEnvironmentId: desktopB,
+      }),
+    ).toBe(false);
+
+    const reconciled = reconcileSandboxAuthorityStatus({
+      authority: { kind: "host-environment", hostEnvironmentId: desktopB },
+      catalogEntries: entries,
+      status: {
+        available: true,
+        sbxPath: "/usr/bin/sbx",
+        defaultProfile: "alpha",
+        profiles: [],
+        sandboxes: [],
+        error: null,
+      },
+    });
+    expect(reconciled.deletedEnvironmentIds).toEqual([]);
+
+    expect(
+      findMatchingSandboxEnvironmentIds({
+        sandboxName: "dev",
+        profile: "alpha",
+        authority: { kind: "host-environment", hostEnvironmentId: desktopB },
+        catalogEntries: entries,
+      }),
+    ).toEqual([]);
+    expect(
+      findMatchingSandboxEnvironmentIds({
+        sandboxName: "dev",
+        profile: "alpha",
+        authority: { kind: "host-environment", hostEnvironmentId: laptopA },
+        catalogEntries: entries,
+      }),
+    ).toEqual([devAId]);
+    expect(
+      matchSandboxConnectedEnvironment(
+        {
+          name: "dev",
+          sshHost: null,
+          profile: "beta",
+          authority: { kind: "host-environment", hostEnvironmentId: laptopA },
+        },
+        entries,
+      ),
+    ).toBe(prodAId);
+  });
+});
+
+describe("sandbox classification and connections partitioning", () => {
+  it("classifies relay sandboxes using explicit linkKind and metadata before label fallback", () => {
+    expect(isSandboxRelayEnvironment({ label: "sbx-alpha", linkKind: "manual" })).toBe(false);
+    expect(isSandboxRelayEnvironment({ label: "custom-box", linkKind: "sandbox" })).toBe(true);
+    expect(
+      isSandboxRelayEnvironment({
+        label: "custom-box",
+        sandbox: { sandboxName: "custom-box", profile: "default" },
+      }),
+    ).toBe(true);
+    expect(isSandboxRelayEnvironment({ label: "sbx-legacy" })).toBe(true);
+    expect(isSandboxRelayEnvironment({ label: "workstation" })).toBe(false);
+  });
+
+  it("resolves catalog and relay sandbox fleet status", () => {
+    const sandboxEntry = relayEntry("sbx-alpha");
+    const regularEntry = relayEntry("desktop");
+    expect(
+      resolveCatalogSandboxFleetStatus({ entry: regularEntry, phase: "connected" }),
+    ).toBeNull();
+    expect(resolveCatalogSandboxFleetStatus({ entry: sandboxEntry, phase: "connected" })).toBe(
+      "active",
+    );
+    expect(resolveCatalogSandboxFleetStatus({ entry: sandboxEntry, phase: "connecting" })).toBe(
+      "active",
+    );
+    expect(
+      resolveCatalogSandboxFleetStatus({
+        entry: { ...sandboxEntry, enabled: false },
+        phase: "connected",
+      }),
+    ).toBe("sleeping");
+    expect(
+      resolveCatalogSandboxFleetStatus({
+        entry: sandboxEntry,
+        phase: "available",
+        dormant: true,
+      }),
+    ).toBe("sleeping");
+    expect(
+      resolveCatalogSandboxFleetStatus({
+        entry: {
+          ...sandboxEntry,
+          sandbox: {
+            sandboxName: "alpha",
+            profile: "default",
+            lifecycle: "deleted",
+          },
+        },
+        phase: "connecting",
+      }),
+    ).toBe("sleeping");
+
+    expect(
+      resolveRelaySandboxFleetStatus({
+        environment: { label: "desktop", linkKind: "manual" },
+        availability: "online",
+      }),
+    ).toBeNull();
+    expect(
+      resolveRelaySandboxFleetStatus({
+        environment: { label: "alpha", linkKind: "sandbox", tunnelReleased: true },
+        availability: "online",
+      }),
+    ).toBe("sleeping");
+    expect(
+      resolveRelaySandboxFleetStatus({
+        environment: { label: "alpha", linkKind: "sandbox" },
+        availability: "online",
+      }),
+    ).toBe("active");
+    expect(
+      resolveRelaySandboxFleetStatus({
+        environment: { label: "alpha", linkKind: "sandbox" },
+        availability: "offline",
+      }),
+    ).toBe("sleeping");
+  });
+
+  it("partitions pinned, regular environments, and active-first sandboxes", () => {
+    const items = [
+      { id: "sleep-1", pinned: false, sandbox: "sleeping" as const },
+      { id: "host-1", pinned: false, sandbox: null },
+      { id: "pin-sbx", pinned: true, sandbox: "sleeping" as const },
+      { id: "active-1", pinned: false, sandbox: "active" as const },
+      { id: "pin-host", pinned: true, sandbox: null },
+      { id: "sleep-2", pinned: false, sandbox: "sleeping" as const },
+    ];
+    const result = partitionEnvironmentsForConnectionsList(items, {
+      isPinned: (item) => item.pinned,
+      isSandbox: (item) => item.sandbox !== null,
+      isActiveSandbox: (item) => item.sandbox === "active",
+    });
+    expect(result.pinned.map((item) => item.id)).toEqual(["pin-sbx", "pin-host"]);
+    expect(result.environments.map((item) => item.id)).toEqual(["host-1"]);
+    expect(result.sandboxes.map((item) => item.id)).toEqual(["active-1", "sleep-1", "sleep-2"]);
   });
 });

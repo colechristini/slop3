@@ -14,6 +14,10 @@ import {
 } from "@t3tools/client-runtime/environment-page";
 import type { EnvironmentMachineKind } from "@t3tools/contracts/environment";
 import { resolveEnvironmentMachineKind } from "@t3tools/contracts/server";
+import {
+  isSandboxCatalogEntry,
+  isSandboxRelayEnvironment,
+} from "@t3tools/client-runtime/state/sandbox-logic";
 import { useGT, useMessages } from "gt-react-native";
 import { useRef, useState } from "react";
 import { useWindowDimensions, View } from "react-native";
@@ -21,6 +25,7 @@ import { useResolveClassNames } from "uniwind";
 import type { SwipeableMethods } from "react-native-gesture-handler/ReanimatedSwipeable";
 
 import { EnvironmentMachineSymbol } from "../../components/EnvironmentMachineSymbol";
+import { SymbolView } from "../../components/ui/AppSymbol";
 import { Button } from "../../components/ui/Button";
 import * as Dialog from "../../components/ui/Dialog";
 import { ListRow } from "../../components/ui/ListRow";
@@ -39,6 +44,7 @@ import { useEnvironmentAccess, useEnvironmentActions } from "./environmentAction
 /** A machine's icon on a tile, with its connection as a dot on the corner. */
 function MachineTile(props: {
   readonly kind: EnvironmentMachineKind;
+  readonly isSandbox?: boolean;
   readonly phase: EnvironmentConnectionPhase | null;
 }) {
   return (
@@ -48,11 +54,20 @@ function MachineTile(props: {
       className="size-[40px]"
     >
       <View className="size-[38px] items-center justify-center rounded-[10px] border-continuous bg-icon-tile">
-        <EnvironmentMachineSymbol
-          kind={props.kind}
-          size={20}
-          tintColorClassName="accent-foreground"
-        />
+        {props.isSandbox ? (
+          <SymbolView
+            name="cube"
+            size={20}
+            tintColorClassName="accent-foreground"
+            type="monochrome"
+          />
+        ) : (
+          <EnvironmentMachineSymbol
+            kind={props.kind}
+            size={20}
+            tintColorClassName="accent-foreground"
+          />
+        )}
       </View>
       {props.phase === null ? null : (
         // The ring is the card showing around the dot.
@@ -109,11 +124,17 @@ export function EnvironmentListRow(props: {
         ? { text: freeze.title, tone: "warning" }
         : environmentListLine(
             {
-              entry: { enabled: environment.isEnabled },
+              entry: {
+                enabled: environment.isEnabled,
+                ...(presentation?.entry.sandbox === undefined
+                  ? {}
+                  : { sandbox: presentation.entry.sandbox }),
+              },
               connection: {
                 phase,
                 error: environment.connectionError,
                 awaitingApproval: presentation?.connection.awaitingApproval,
+                dormant: presentation?.connection.dormant,
               },
             },
             access.route,
@@ -170,6 +191,7 @@ export function EnvironmentListRow(props: {
             tile={
               <MachineTile
                 kind={resolveEnvironmentMachineKind(serverConfig)}
+                isSandbox={presentation ? isSandboxCatalogEntry(presentation.entry) : false}
                 phase={off ? null : phase}
               />
             }
@@ -216,6 +238,7 @@ export function AvailableEnvironmentRow(props: {
           kind={resolveEnvironmentMachineKind(
             status?.descriptor === undefined ? null : { environment: status.descriptor },
           )}
+          isSandbox={isSandboxRelayEnvironment(entry.environment)}
           phase={null}
         />
       }

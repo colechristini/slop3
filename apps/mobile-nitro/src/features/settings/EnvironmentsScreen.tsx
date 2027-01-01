@@ -8,14 +8,19 @@ import {
   environmentSwipeActions,
   type EnvironmentAction,
   type EnvironmentTone,
-  groupEnvironments,
 } from "@t3tools/client-runtime/environment-page";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import { MACHINE_SYMBOLS } from "@t3tools/client-runtime/machine-symbols";
 import { pullRequestRoutingSummary } from "@t3tools/client-runtime/pull-request-routing-options";
 import type { Discovery } from "@t3tools/client-runtime/relay";
 import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
-import { catalogEntryDisplayLabel } from "@t3tools/client-runtime/state/sandbox-logic";
+import {
+  catalogEntryDisplayLabel,
+  isSandboxCatalogEntry,
+  isSandboxRelayEnvironment,
+  partitionEnvironmentsForConnectionsList,
+  resolveCatalogSandboxFleetStatus,
+} from "@t3tools/client-runtime/state/sandbox-logic";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { EnvironmentMachineKind } from "@t3tools/contracts/environment";
 import { resolveEnvironmentMachineKind } from "@t3tools/contracts/server";
@@ -81,7 +86,7 @@ function SandboxConnectionRetentionSection() {
       title={m(msg("Remove old sandbox connections"))}
       footer={m(
         msg(
-          "Removes sandbox connections saved on this device that have not been used for this long. Pinned and connected ones stay.",
+          "Drop unused sandbox connections on this device after this long. Chats and pinned sandboxes stay.",
         ),
       )}
     >
@@ -116,7 +121,23 @@ export function EnvironmentsScreen() {
   const accountHasRows =
     signedIn && (available.length > 0 || discovery.refreshing || Option.isSome(discovery.error));
   const [refreshing, setRefreshing] = useState(false);
-  const { pinned, others } = groupEnvironments(presentations, ({ entry }) => entry.pinned === true);
+  const partitioned = partitionEnvironmentsForConnectionsList(presentations, {
+    isPinned: ({ entry }) => entry.pinned === true,
+    isSandbox: ({ entry }) => isSandboxCatalogEntry(entry),
+    isActiveSandbox: (presentation) =>
+      resolveCatalogSandboxFleetStatus({
+        entry: presentation.entry,
+        phase: presentation.connection.phase,
+        dormant: presentation.connection.dormant,
+      }) === "active",
+  });
+  const availableMachines = signedIn
+    ? available.filter((entry) => !isSandboxRelayEnvironment(entry.environment))
+    : [];
+  const availableSandboxes = signedIn
+    ? available.filter((entry) => isSandboxRelayEnvironment(entry.environment))
+    : [];
+  const hasSandboxesSection = partitioned.sandboxes.length > 0 || availableSandboxes.length > 0;
   const open = (environmentId: EnvironmentId) => navigation.push("Environment", { environmentId });
   const row = (presentation: EnvironmentPresentation) => (
     <EnvironmentRow
@@ -160,21 +181,41 @@ export function EnvironmentsScreen() {
           <NoEnvironments key="empty" onAdd={add} />
         ) : null}
         <UpdateAllServersSection key="update" />
-        {pinned.length === 0 ? null : (
+        {partitioned.pinned.length === 0 ? null : (
           <GroupedSection
             key="pinned"
             separated
             title={m(msg({ context: "section heading for pinned environments" })`Pinned`)}
           >
-            {pinned.map(row)}
+            {partitioned.pinned.map(row)}
           </GroupedSection>
         )}
-        {others.length === 0 ? null : (
-          <GroupedSection key="others" separated title={m(msg("On this device"))}>
-            {others.map(row)}
+        {partitioned.environments.length === 0 ? null : (
+          <GroupedSection
+            key="others"
+            separated
+            title={
+              hasSandboxesSection
+                ? m(msg({ context: "section heading for non-sandbox environments" })`Machines`)
+                : m(msg("On this device"))
+            }
+          >
+            {partitioned.environments.map(row)}
           </GroupedSection>
         )}
-        {signedIn ? <AccountSection key="account" /> : null}
+        {hasSandboxesSection ? (
+          <GroupedSection
+            key="sandboxes"
+            separated
+            title={m(msg({ context: "section heading for sandbox environments" })`Sandboxes`)}
+          >
+            {partitioned.sandboxes.map(row)}
+            {availableSandboxes.map((entry) => (
+              <AvailableRow key={entry.environment.environmentId} entry={entry} />
+            ))}
+          </GroupedSection>
+        ) : null}
+        {signedIn ? <AccountSection key="account" available={availableMachines} /> : null}
         {catalog.entries.size < 2 ? null : (
           <GroupedSection
             key="all"
@@ -220,6 +261,7 @@ function NoEnvironments(props: { readonly onAdd: () => void }) {
 /** A machine's icon on a tile, with its connection as a dot on the corner. */
 function MachineTile(props: {
   readonly kind: EnvironmentMachineKind;
+  readonly isSandbox?: boolean;
   readonly dot: string | null;
   readonly dimmed?: boolean;
 }) {
@@ -230,7 +272,11 @@ function MachineTile(props: {
         layout={{ width: 38, height: 38, alignItems: "center", justifyContent: "center" }}
         style={{ background: theme.iconTile, cornerRadius: 10 }}
       >
-        <Icon name={MACHINE_SYMBOLS[props.kind]} size={20} color={theme.foreground} />
+        <Icon
+          name={props.isSandbox ? "cube" : MACHINE_SYMBOLS[props.kind]}
+          size={20}
+          color={theme.foreground}
+        />
       </View>
       {props.dot === null ? null : (
         <View
@@ -340,6 +386,7 @@ function EnvironmentRow(props: {
           leading={
             <MachineTile
               kind={resolveEnvironmentMachineKind(serverConfig)}
+              isSandbox={isSandboxCatalogEntry(entry)}
               dot={off ? null : phaseColor(theme, connection.phase)}
               dimmed={off}
             />
@@ -371,10 +418,12 @@ function EnvironmentRow(props: {
 }
 
 /** The account's machines that aren't on this device yet, or why they can't be listed. */
-function AccountSection() {
+function AccountSection(props: {
+  readonly available: ReadonlyArray<Discovery.RelayDiscoveredEnvironment>;
+}) {
   const m = useMessages();
   const theme = useTheme();
-  const available = useAtomValue(availableRelayEnvironmentsAtom);
+  const { available } = props;
   const discovery = useAtomValue(relayEnvironmentDiscovery.stateValueAtom);
   const error = discovery.refreshing ? null : Option.getOrNull(discovery.error);
   if (available.length === 0 && error === null && !discovery.refreshing) return null;
@@ -459,6 +508,7 @@ function AvailableRow({ entry }: { readonly entry: Discovery.RelayDiscoveredEnvi
           kind={resolveEnvironmentMachineKind(
             status?.descriptor === undefined ? null : { environment: status.descriptor },
           )}
+          isSandbox={isSandboxRelayEnvironment(entry.environment)}
           dot={null}
         />
       }

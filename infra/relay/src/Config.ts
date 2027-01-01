@@ -6,6 +6,7 @@ import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import {
   DEFAULT_SANDBOX_CONNECTION_RETENTION_DAYS,
+  DEFAULT_SANDBOX_DORMANT_LINK_REVOKE_DAYS,
   SandboxRetentionDays,
 } from "@t3tools/contracts/sandbox";
 
@@ -53,6 +54,19 @@ export const sandboxLinkRetentionDaysConfig = Config.String(
   Config.mapEffect((value) =>
     value.trim() === ""
       ? Effect.succeed(DEFAULT_SANDBOX_CONNECTION_RETENTION_DAYS)
+      : decodeSandboxLinkRetentionDays(value.trim()).pipe(
+          Effect.mapError((error) => new Config.ConfigError(error)),
+        ),
+  ),
+);
+
+export const sandboxLinkHardRevokeDaysConfig = Config.String(
+  "RELAY_SANDBOX_LINK_HARD_REVOKE_DAYS",
+).pipe(
+  Config.withDefault(""),
+  Config.mapEffect((value) =>
+    value.trim() === ""
+      ? Effect.succeed(DEFAULT_SANDBOX_DORMANT_LINK_REVOKE_DAYS)
       : decodeSandboxLinkRetentionDays(value.trim()).pipe(
           Effect.mapError((error) => new Config.ConfigError(error)),
         ),
@@ -108,9 +122,10 @@ export class RelayConfiguration extends Context.Service<
     readonly managedEndpointCleanupMode?: ManagedEndpointCleanupMode;
     readonly legacyManagedEndpointCleanupMode?: ManagedEndpointCleanupMode;
     readonly legacyTunnelGraceMinutes?: number;
-    /** Unlinks sandbox links unused for `sandboxLinkRetentionDays`; unset is `off`. */
+    /** Releases sandbox tunnels unused for `sandboxLinkRetentionDays` and revokes dormant links after `sandboxLinkHardRevokeDays`; unset is `off`. */
     readonly sandboxLinkCleanupMode?: ManagedEndpointCleanupMode;
     readonly sandboxLinkRetentionDays?: number;
+    readonly sandboxLinkHardRevokeDays?: number;
     /** Seals cached connector tokens. */
     readonly managedEndpointConnectorTokenKey: Redacted.Redacted<string>;
     readonly t3Chat?: T3ChatSettings;

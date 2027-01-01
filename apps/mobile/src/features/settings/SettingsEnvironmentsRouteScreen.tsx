@@ -1,6 +1,11 @@
 import { useAtomValue } from "@effect/atom-react";
 import { useNavigation } from "@react-navigation/native";
-import { groupEnvironments } from "@t3tools/client-runtime/environment-page";
+import {
+  isSandboxCatalogEntry,
+  isSandboxRelayEnvironment,
+  partitionEnvironmentsForConnectionsList,
+  resolveCatalogSandboxFleetStatus,
+} from "@t3tools/client-runtime/state/sandbox-logic";
 import { pullRequestRoutingSummary } from "@t3tools/client-runtime/pull-request-routing-options";
 import { managedRelaySessionAtom } from "@t3tools/client-runtime/relay";
 import { useGT, useMessages } from "gt-react-native";
@@ -17,6 +22,7 @@ import { ListRow } from "../../components/ui/ListRow";
 import { RefreshControl } from "../../components/ui/RefreshControl";
 import { ScreenScrollView as ScrollView } from "../../components/ui/ScreenScrollView";
 import { environmentCatalog } from "../../connection/catalog";
+import { environmentPresentations } from "../../state/presentation";
 import { copyTextWithHaptic } from "../../lib/copyTextWithHaptic";
 import { useUniwindTheme } from "../../lib/useUniwindTheme";
 import type { ConnectedEnvironmentSummary } from "../../state/remote-runtime-types";
@@ -44,6 +50,7 @@ export function SettingsEnvironmentsRouteScreen() {
   const { connectedEnvironments } = useRemoteConnections();
   const controller = useConnectionController();
   const catalog = useAtomValue(environmentCatalog.catalogValueAtom);
+  const presentations = useAtomValue(environmentPresentations.presentationsAtom);
   const permissions = useAtomValue(environmentCatalog.pullRequestRoutingPermissionsValueAtom);
   const relaySession = useAtomValue(managedRelaySessionAtom);
   const headerIconColor = useUniwindTheme()["--color-icon"];
@@ -59,7 +66,31 @@ export function SettingsEnvironmentsRouteScreen() {
     : signedIn
       ? controller.availableRelayEnvironments
       : [];
-  const { pinned, others } = groupEnvironments(environments, ({ isPinned }) => isPinned);
+  const partitioned = partitionEnvironmentsForConnectionsList(environments, {
+    isPinned: ({ isPinned }) => isPinned,
+    isSandbox: (environment) => {
+      const entry = catalog.entries.get(environment.environmentId);
+      return entry !== undefined && isSandboxCatalogEntry(entry);
+    },
+    isActiveSandbox: (environment) => {
+      const presentation = presentations.get(environment.environmentId);
+      if (presentation === undefined) return false;
+      return (
+        resolveCatalogSandboxFleetStatus({
+          entry: presentation.entry,
+          phase: presentation.connection.phase,
+          dormant: presentation.connection.dormant,
+        }) === "active"
+      );
+    },
+  });
+  const availableMachines = available.filter(
+    (entry) => !isSandboxRelayEnvironment(entry.environment),
+  );
+  const availableSandboxes = available.filter((entry) =>
+    isSandboxRelayEnvironment(entry.environment),
+  );
+  const hasSandboxesSection = partitioned.sandboxes.length > 0 || availableSandboxes.length > 0;
 
   const [refreshing, setRefreshing] = useState(false);
   const refreshPendingRef = useRef(false);
@@ -143,22 +174,44 @@ export function SettingsEnvironmentsRouteScreen() {
             <NoEnvironments onAdd={add} />
           ) : null}
           <UpdateAllServersSection />
-          {pinned.length === 0 ? null : (
+          {partitioned.pinned.length === 0 ? null : (
             <SettingsSection
               separated
               title={gt({ context: "section heading for pinned environments" })`Pinned`}
             >
-              {pinned.map(row)}
+              {partitioned.pinned.map(row)}
             </SettingsSection>
           )}
-          {others.length === 0 ? null : (
-            <SettingsSection separated title={gt`On this device`}>
-              {others.map(row)}
+          {partitioned.environments.length === 0 ? null : (
+            <SettingsSection
+              separated
+              title={
+                hasSandboxesSection
+                  ? gt({ context: "section heading for non-sandbox environments" })`Machines`
+                  : gt`On this device`
+              }
+            >
+              {partitioned.environments.map(row)}
             </SettingsSection>
           )}
-          {available.length === 0 && listError === null && !loading ? null : (
+          {hasSandboxesSection ? (
+            <SettingsSection
+              separated
+              title={gt({ context: "section heading for sandbox environments" })`Sandboxes`}
+            >
+              {partitioned.sandboxes.map(row)}
+              {availableSandboxes.map((entry) => (
+                <AvailableEnvironmentRow
+                  key={entry.environment.environmentId}
+                  entry={entry}
+                  onAdd={() => controller.connectRelayEnvironment(entry.environment)}
+                />
+              ))}
+            </SettingsSection>
+          ) : null}
+          {availableMachines.length === 0 && listError === null && !loading ? null : (
             <SettingsSection separated title={gt`On your ${{ product: "S3 Connect" }} account`}>
-              {available.map((entry) => (
+              {availableMachines.map((entry) => (
                 <AvailableEnvironmentRow
                   key={entry.environment.environmentId}
                   entry={entry}

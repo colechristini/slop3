@@ -23,11 +23,9 @@ import {
 } from "../components/chat/providerSignIn.logic";
 import {
   collectConnectedChatsForSandbox,
-  collectSandboxEnvironmentIds,
   enrichProviderModelsFromPeers,
   enrichProviderSlashCommandsFromPeers,
   extractSandboxNameFromCatalogEntry,
-  findDeletedSandboxEnvironmentIds,
   findMatchingSandboxEnvironmentIds,
   formatSandboxDisplayLabel,
   isSandboxAsleepErrorMessage,
@@ -40,7 +38,6 @@ import {
   selectSandboxHostEnvironmentId,
   type SandboxAutoSleepThreadLike,
   type SandboxConnectedChatThreadLike,
-  shouldForgetDeletedSandboxEnvironment,
   shouldSleepSandboxAfterSettlingThread,
 } from "./sandbox.logic";
 
@@ -161,7 +158,7 @@ describe("sandbox.logic", () => {
     expect(extractSandboxNameFromCatalogEntry(regularSshEntry)).toBeNull();
   });
 
-  it("finds matching and deleted sandbox catalog entries without touching primary or non-sandbox remotes", () => {
+  it("finds matching sandbox catalog entries without touching primary or non-sandbox remotes", () => {
     const pairedDeletedEnv = EnvironmentId.make("env-paired-deleted");
     const liveSandboxEnv = EnvironmentId.make("env-live-sbx");
     const deletedSshSandboxEnv = EnvironmentId.make("env-deleted-ssh-sbx");
@@ -222,154 +219,6 @@ describe("sandbox.logic", () => {
         hostEnvironmentId: macEnv,
       }),
     ).toEqual([pairedDeletedEnv]);
-
-    expect(
-      findDeletedSandboxEnvironmentIds({
-        catalogEntries: catalog,
-        liveSandboxes: [{ name: "alive-box", sshHost: "sbx-alive-box" }],
-        hostEnvironmentId: macEnv,
-      }),
-    ).toEqual([deletedSshSandboxEnv, pairedDeletedEnv]);
-
-    // Relay / persisted sandbox entries without an `sbx ` prefix or SSH alias are detected too.
-    const liveRelayEnv = EnvironmentId.make("env-live-relay");
-    const deletedRelayEnv = EnvironmentId.make("env-deleted-relay");
-    const relayCatalog = new Map<EnvironmentId, ConnectionCatalogEntry>([
-      ...catalog,
-      [
-        liveRelayEnv,
-        {
-          target: new BearerConnectionTarget({
-            environmentId: liveRelayEnv,
-            label: "alive-relay",
-            connectionId: "conn-live-relay",
-          }),
-          profile: Option.none(),
-          enabled: true,
-        },
-      ],
-      [
-        deletedRelayEnv,
-        {
-          target: new BearerConnectionTarget({
-            environmentId: deletedRelayEnv,
-            label: "gone-relay",
-            connectionId: "conn-gone-relay",
-          }),
-          profile: Option.none(),
-          enabled: true,
-        },
-      ],
-    ]);
-    expect(
-      findDeletedSandboxEnvironmentIds({
-        catalogEntries: relayCatalog,
-        liveSandboxes: [
-          { name: "alive-box", sshHost: "sbx-alive-box" },
-          { name: "alive-relay", sshHost: null, s3EnvironmentId: liveRelayEnv },
-        ],
-        hostEnvironmentId: macEnv,
-        persistedSandboxIds: new Set([liveRelayEnv, deletedRelayEnv]),
-      }),
-    ).toEqual([deletedSshSandboxEnv, pairedDeletedEnv, deletedRelayEnv]);
-
-    // Paired sbx-<name>, persisted fallback labels ("modal"), double-prefixed sandboxes
-    // (sbx-infra-a1b2), and actively connected/connecting sandboxes must not be marked deleted,
-    // while genuinely removed sbx-<name> entries still clean up.
-    const hyphenPairedLiveEnv = EnvironmentId.make("env-hyphen-live");
-    const hyphenPairedDeadEnv = EnvironmentId.make("env-hyphen-dead");
-    const fallbackLabelLiveEnv = EnvironmentId.make("env-fallback-label-live");
-    const doublePrefixLiveEnv = EnvironmentId.make("env-double-prefix-live");
-    const barePrefixedLiveEnv = EnvironmentId.make("env-bare-prefixed-live");
-    const activeConnEnv = EnvironmentId.make("env-active-conn");
-    const realWorldCatalog = new Map<EnvironmentId, ConnectionCatalogEntry>([
-      [
-        hyphenPairedLiveEnv,
-        {
-          target: new BearerConnectionTarget({
-            environmentId: hyphenPairedLiveEnv,
-            label: "sbx-paired-live",
-            connectionId: "conn-hyphen-live",
-          }),
-          profile: Option.none(),
-          enabled: true,
-        },
-      ],
-      [
-        hyphenPairedDeadEnv,
-        {
-          target: new BearerConnectionTarget({
-            environmentId: hyphenPairedDeadEnv,
-            label: "sbx-paired-dead",
-            connectionId: "conn-hyphen-dead",
-          }),
-          profile: Option.none(),
-          enabled: true,
-        },
-      ],
-      [
-        fallbackLabelLiveEnv,
-        {
-          target: new BearerConnectionTarget({
-            environmentId: fallbackLabelLiveEnv,
-            label: "modal",
-            connectionId: "conn-fallback-label",
-          }),
-          profile: Option.none(),
-          enabled: true,
-        },
-      ],
-      [
-        doublePrefixLiveEnv,
-        {
-          target: new BearerConnectionTarget({
-            environmentId: doublePrefixLiveEnv,
-            label: "sbx-sbx-infra-a1b2",
-            connectionId: "conn-double-prefix",
-          }),
-          profile: Option.none(),
-          enabled: true,
-        },
-      ],
-      [
-        barePrefixedLiveEnv,
-        {
-          target: new BearerConnectionTarget({
-            environmentId: barePrefixedLiveEnv,
-            label: "sbx-infra-a1b2",
-            connectionId: "conn-bare-prefixed",
-          }),
-          profile: Option.none(),
-          enabled: true,
-        },
-      ],
-      [
-        activeConnEnv,
-        {
-          target: new BearerConnectionTarget({
-            environmentId: activeConnEnv,
-            label: "sbx-connecting-box",
-            connectionId: "conn-active",
-          }),
-          profile: Option.none(),
-          enabled: true,
-        },
-      ],
-    ]);
-    expect(
-      findDeletedSandboxEnvironmentIds({
-        catalogEntries: realWorldCatalog,
-        liveSandboxes: [
-          { name: "paired-live", sshHost: null },
-          { name: "modal-backed-box", sshHost: null },
-          { name: "sbx-infra-a1b2", sshHost: null },
-        ],
-        hostEnvironmentId: macEnv,
-        persistedSandboxIds: new Set([fallbackLabelLiveEnv, activeConnEnv]),
-        persistedSandboxNames: new Map([[fallbackLabelLiveEnv, "modal-backed-box"]]),
-        activeEnvironmentIds: new Set([activeConnEnv]),
-      }),
-    ).toEqual([hyphenPairedDeadEnv]);
   });
 
   it("selects disconnected connectable sandboxes while excluding connected, disabled, and unconnectable ones", () => {
@@ -416,41 +265,6 @@ describe("sandbox.logic", () => {
     });
 
     expect(selected.map((sandbox) => sandbox.name)).toEqual(["asleep-ssh", "awake-t3"]);
-  });
-
-  it("collects persisted, catalog-detected, and matched sandbox IDs while pruning removed entries and protecting local", () => {
-    const staleId = EnvironmentId.make("env-removed");
-    const matchedId = EnvironmentId.make("env-matched");
-    const catalog = new Map<EnvironmentId, ConnectionCatalogEntry>([
-      [
-        macEnv,
-        {
-          target: new PrimaryConnectionTarget({
-            environmentId: macEnv,
-            label: "Mac",
-            httpBaseUrl: "http://127.0.0.1:3773",
-            wsBaseUrl: "ws://127.0.0.1:3773",
-          }),
-          profile: Option.none(),
-          enabled: true,
-        },
-      ],
-      [remoteEnv, makeSshEntry({ environmentId: remoteEnv, label: "VPS", alias: "my-vps" })],
-      [sandboxEnv, makeSshEntry({ environmentId: sandboxEnv, label: "sbx", alias: "sbx-a" })],
-    ]);
-
-    const ids = collectSandboxEnvironmentIds({
-      catalogEntries: catalog,
-      persistedSandboxIds: [macEnv, remoteEnv, staleId],
-      matchedSandboxEnvironmentIds: [matchedId],
-      localEnvironmentId: macEnv,
-    });
-
-    expect(ids.has(macEnv)).toBe(false);
-    expect(ids.has(remoteEnv)).toBe(true);
-    expect(ids.has(sandboxEnv)).toBe(true);
-    expect(ids.has(matchedId)).toBe(true);
-    expect(ids.has(staleId)).toBe(false);
   });
 
   it("redirects sandbox project refs to the local machine when present", () => {
@@ -873,12 +687,6 @@ describe("formatSandboxDisplayLabel", () => {
         connectionError: "sbx: no sandbox named foo",
       }),
     ).toBe("deleted");
-  });
-
-  it("retains deleted sandbox catalog entries that still hold chats", () => {
-    expect(shouldForgetDeletedSandboxEnvironment({ enabled: false, threadCount: 3 })).toBe(true);
-    expect(shouldForgetDeletedSandboxEnvironment({ enabled: true, threadCount: 0 })).toBe(true);
-    expect(shouldForgetDeletedSandboxEnvironment({ enabled: true, threadCount: 2 })).toBe(false);
   });
 
   it("determines whether settling a thread should put its sandbox to sleep", () => {

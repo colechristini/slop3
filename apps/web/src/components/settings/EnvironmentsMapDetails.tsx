@@ -39,9 +39,11 @@ import {
   fleetSummary,
   fleetTwoWayLinks,
   isLinkEdge,
+  isSandboxFoldGroup,
   linkNeedsAttention,
   linkTroubleRank,
 } from "@t3tools/client-runtime/environments-map";
+import { isSandboxCatalogEntry } from "@t3tools/client-runtime/state/sandbox-logic";
 import { useForgetPeerLink } from "./LinkedEnvironmentsSettings";
 import { savedBackendStatus } from "./SavedEnvironmentRows";
 
@@ -453,53 +455,84 @@ function StackDetails({
   const shown = filtering
     ? members.filter((member) => fleetNameMatches(member.label, query))
     : members;
+  const isSandboxStack = isSandboxFoldGroup(stack.group);
+  const linkedMembers = isSandboxStack
+    ? stack.memberIds.filter((id) => links.some((edge) => edge.from === id || edge.to === id))
+        .length
+    : 0;
   const range =
     stack.firstLabel === stack.lastLabel
       ? stack.firstLabel
       : `${stack.firstLabel} … ${stack.lastLabel}`;
+  const heading = isSandboxStack
+    ? stack.group === "active-sandboxes"
+      ? gt`Active sandboxes`
+      : gt`Sleeping sandboxes`
+    : range;
   const sources = stack.sources.map((source) => nodeById.get(source.sourceId)?.label ?? "");
   const [only] = stack.sources;
   return (
     <div className={SECTION}>
       <div className="flex flex-wrap items-start justify-between gap-2">
         <Heading
-          detail={(stack.kind === "environments"
+          detail={(isSandboxStack
             ? [
                 gt`${plural(
                   { count: members.length },
                   {
-                    one: part`${n} environment`,
-                    other: part`${n} environments`,
+                    one: part`${n} sandbox`,
+                    other: part`${n} sandboxes`,
                   },
                 )}`,
-                gt({ context: "these environments take part in no link" })`No links`,
-              ]
-            : [
-                gt`${plural(
-                  { machines: members.length },
-                  {
-                    one: part`${n} machine`,
-                    other: part`${n} machines`,
-                  },
-                )}`,
-                sources.join(", "),
-                ...(stack.sources.length === 1 && only !== undefined
-                  ? [m(accessConfig[only.access].label)]
+                ...(linkedMembers > 0
+                  ? [
+                      gt`${plural(
+                        { count: linkedMembers },
+                        {
+                          one: part`${n} linked`,
+                          other: part`${n} linked`,
+                        },
+                      )}`,
+                    ]
                   : []),
-                gt({
-                  context:
-                    "on a card for a group of linked machines: how many of them answer right now",
-                })`${plural(
-                  { reachable: stack.reachable },
-                  {
-                    "=0": "None reachable",
-                    other: part`${n} reachable`,
-                  },
-                )}`,
               ]
+            : stack.kind === "environments"
+              ? [
+                  gt`${plural(
+                    { count: members.length },
+                    {
+                      one: part`${n} environment`,
+                      other: part`${n} environments`,
+                    },
+                  )}`,
+                  gt({ context: "these environments take part in no link" })`No links`,
+                ]
+              : [
+                  gt`${plural(
+                    { machines: members.length },
+                    {
+                      one: part`${n} machine`,
+                      other: part`${n} machines`,
+                    },
+                  )}`,
+                  sources.join(", "),
+                  ...(stack.sources.length === 1 && only !== undefined
+                    ? [m(accessConfig[only.access].label)]
+                    : []),
+                  gt({
+                    context:
+                      "on a card for a group of linked machines: how many of them answer right now",
+                  })`${plural(
+                    { reachable: stack.reachable },
+                    {
+                      "=0": "None reachable",
+                      other: part`${n} reachable`,
+                    },
+                  )}`,
+                ]
           ).join(" · ")}
         >
-          {range}
+          {heading}
         </Heading>
         <Button size="xs" variant="outline" onClick={onToggle}>
           {stack.expanded
@@ -516,7 +549,11 @@ function StackDetails({
               type="text"
               role="searchbox"
               value={query}
-              aria-label={gt`Filter these machines by name`}
+              aria-label={
+                isSandboxStack
+                  ? gt`Filter these sandboxes by name`
+                  : gt`Filter these machines by name`
+              }
               placeholder={gt`Filter by name`}
               onChange={(event) => setQuery(event.target.value)}
               onKeyDown={(event) => {
@@ -803,6 +840,7 @@ function NodeDetails({
         (environment ? (
           <EnvironmentRow
             kind={resolveEnvironmentMachineKind(environment.serverConfig)}
+            isSandbox={isSandboxCatalogEntry(environment.entry)}
             label={environment.label}
             subtitle={
               <>

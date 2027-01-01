@@ -19,11 +19,13 @@ import {
   forgetRemovedConnectionsInCatalog,
   removeConnectionFromCatalog,
   replaceCatalogValue,
+  sandboxBindingsFromCatalog,
   setConnectionEnabledInCatalog,
   setConnectionPinnedInCatalog,
   setConnectionActivityInCatalog,
   setLastConnectedRouteInCatalog,
   setRoutesInCatalog,
+  setSandboxMetadataInCatalog,
   ThreadTriageOutboxStore,
 } from "@t3tools/client-runtime/platform";
 import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
@@ -168,6 +170,10 @@ export const layer = Layer.effectContext(
         Effect.map(connectionActivityFromCatalog),
         Effect.mapError(targetError("list-targets")),
       ),
+      listSandboxMetadata: catalog.read.pipe(
+        Effect.map(sandboxBindingsFromCatalog),
+        Effect.mapError(targetError("list-targets")),
+      ),
     });
     const registrationStore = Persistence.ConnectionRegistrationStore.of({
       register: Effect.fn("Persistence.ConnectionRegistrationStore.register")(
@@ -241,6 +247,12 @@ export const layer = Layer.effectContext(
         catalog
           .update((document) => setConnectionActivityInCatalog(document, activity))
           .pipe(Effect.mapError(targetError("set-connection-routes"))),
+      ),
+      setSandboxMetadata: Effect.fn("Persistence.ConnectionRegistrationStore.setSandboxMetadata")(
+        (environmentId, sandbox) =>
+          catalog
+            .update((document) => setSandboxMetadataInCatalog(document, environmentId, sandbox))
+            .pipe(Effect.mapError(targetError("set-connection-routes"))),
       ),
     });
     const profileStore = ProfileStore.make({

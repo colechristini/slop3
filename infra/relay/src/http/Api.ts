@@ -1272,10 +1272,22 @@ export const layerClientApi = HttpApiBuilder.group(
         "getEnvironmentLinkStatus",
         Effect.fn("relay.api.client.getEnvironmentLinkStatus")(function* (args) {
           const { userId } = yield* RelayClientPrincipal;
-          const link = yield* links
-            .getForUser({ userId, environmentId: args.params.environmentId })
+          const row = yield* links
+            .getWithAllocationForUser({ userId, environmentId: args.params.environmentId })
             .pipe(Effect.catch(() => relayInternalErrorResponse("internal_error")));
-          return { linked: link !== null };
+          if (row === null) {
+            return { linked: false };
+          }
+          const allocation = row.allocation;
+          const tunnelReleasedWithoutRecovery =
+            allocation !== null &&
+            allocation.tunnelReleasedAt !== null &&
+            !(
+              allocation.recoveryEnabledAt !== null &&
+              allocation.recoveryEnvironmentPublicKey !== null &&
+              allocation.recoveryEnvironmentPublicKey === row.link.environmentPublicKey
+            );
+          return { linked: !tunnelReleasedWithoutRecovery };
         }, mapRelayCommonApiErrors("not_authorized")),
       )
       .handle(
@@ -1288,6 +1300,7 @@ export const layerClientApi = HttpApiBuilder.group(
             .release({
               userId,
               environmentId: params.environmentId,
+              markReleased: true,
             })
             .pipe(Effect.catch(() => relayInternalErrorResponse("upstream_unavailable")));
           return { ok: released };

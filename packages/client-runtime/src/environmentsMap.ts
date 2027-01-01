@@ -1,6 +1,7 @@
 import type { ConnectionRouteKind, EnvironmentConnectionPhase } from "./connection/index.ts";
 import { linkBackOffer } from "./linkBatch.ts";
 import { peerLinkHealth, type PeerLinkHealth } from "./state/peerLinks.ts";
+import type { SandboxFleetStatus } from "./state/sandboxLogic.ts";
 import { AuthMcpClientAccess } from "@t3tools/contracts/auth";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { EnvironmentMachineKind } from "@t3tools/contracts/environment";
@@ -46,6 +47,8 @@ export interface FleetEnvironmentInput {
   readonly canWriteAccess: boolean;
   /** An address another machine can reach it at, so a link to it needs no typed address. */
   readonly hasLinkAddress: boolean;
+  /** Set when this entry is a sandbox, so the map folds it into active or sleeping sandboxes. */
+  readonly sandbox?: SandboxFleetStatus | null;
 }
 
 /** A machine on the user's T3 Connect account that this client has not saved. */
@@ -54,6 +57,7 @@ export interface FleetConnectMachineInput {
   readonly label: string;
   readonly machine: EnvironmentMachineKind | null;
   readonly availability: "checking" | "online" | "offline" | "error";
+  readonly sandbox?: SandboxFleetStatus | null;
 }
 
 /**
@@ -93,6 +97,7 @@ export type FleetNode =
       readonly mintable: boolean;
       readonly canWriteAccess: boolean;
       readonly hasLinkAddress: boolean;
+      readonly sandbox: SandboxFleetStatus | null;
     }
   | {
       readonly id: string;
@@ -101,6 +106,7 @@ export type FleetNode =
       readonly label: string;
       readonly machine: EnvironmentMachineKind | null;
       readonly availability: FleetConnectMachineInput["availability"];
+      readonly sandbox: SandboxFleetStatus | null;
     }
   /** Seen only as another environment's link target; the client is not connected to it. */
   | {
@@ -208,6 +214,7 @@ export function buildFleetGraph(input: {
         environment.hasLinkAddress,
       canWriteAccess: environment.canWriteAccess,
       hasLinkAddress: environment.hasLinkAddress,
+      sandbox: environment.sandbox ?? null,
     });
     for (const route of environment.routes) {
       const edgeId = `route:${id}:${route.id}`;
@@ -234,6 +241,7 @@ export function buildFleetGraph(input: {
       label: machine.label,
       machine: machine.machine,
       availability: machine.availability,
+      sandbox: machine.sandbox ?? null,
     });
     edges.set(`route:${id}:offer`, {
       id: `route:${id}:offer`,
@@ -390,8 +398,19 @@ const ACCESS_ORDER = AuthMcpClientAccess.literals;
 const FLEET_LANE_PITCH = 12;
 const labelOrder = new Intl.Collator("en", { numeric: true, sensitivity: "base" });
 
-/** Why an environment with no links is folded away: what the client knows of it, never a probe. */
-export type FleetFoldGroup = "offline" | "off" | "update" | "not-added";
+/** Why an environment or sandbox is folded away: what the client knows of it, never a probe. */
+export type FleetFoldGroup =
+  | "active-sandboxes"
+  | "sleeping-sandboxes"
+  | "offline"
+  | "off"
+  | "update"
+  | "not-added";
+
+export const isSandboxFoldGroup = (
+  group: FleetFoldGroup | null,
+): group is "active-sandboxes" | "sleeping-sandboxes" =>
+  group === "active-sandboxes" || group === "sleeping-sandboxes";
 
 /**
  * Machines drawn as a single node, each still listed in the details. `targets` are machines
@@ -443,6 +462,12 @@ function foldGroup(node: FleetNode): FleetFoldGroup | null {
 }
 
 const FOLD_ORDER: ReadonlyArray<FleetFoldGroup> = ["offline", "off", "update", "not-added"];
+const SANDBOX_FOLD_ORDER: ReadonlyArray<
+  readonly ["active-sandboxes" | "sleeping-sandboxes", SandboxFleetStatus]
+> = [
+  ["active-sandboxes", "active"],
+  ["sleeping-sandboxes", "sleeping"],
+];
 
 export function fleetStacks(graph: FleetGraph, expanded: ReadonlySet<string>): FleetStack[] {
   const byId = new Map(graph.nodes.map((node) => [node.id, node]));
@@ -511,8 +536,6 @@ export function fleetStacks(graph: FleetGraph, expanded: ReadonlySet<string>): F
   const hosts = graph.nodes.filter(
     (node) => node.kind === "environment" || node.kind === "connect",
   );
-  if (hosts.length <= FLEET_FOLD_ENVIRONMENTS_OVER) return stacks;
-  const linked = new Set(links.flatMap((link) => [link.from, link.to]));
   const routesOf = new Map<string, string[]>();
   for (const edge of graph.edges) {
     if (edge.kind !== "route") continue;
@@ -520,8 +543,52 @@ export function fleetStacks(graph: FleetGraph, expanded: ReadonlySet<string>): F
     if (routes === undefined) routesOf.set(edge.to, [edge.id]);
     else routes.push(edge.id);
   }
+  const outgoingToTarget = new Set<string>();
+  const linksTouching = new Map<string, string[]>();
+  for (const link of links) {
+    if (byId.get(link.to)?.kind === "target") {
+      outgoingToTarget.add(link.from);
+    }
+    const fromLinks = linksTouching.get(link.from);
+    if (fromLinks === undefined) linksTouching.set(link.from, [link.id]);
+    else fromLinks.push(link.id);
+    const toLinks = linksTouching.get(link.to);
+    if (toLinks === undefined) linksTouching.set(link.to, [link.id]);
+    else toLinks.push(link.id);
+  }
+  // Sandboxes always condense into active/sleeping boxes (even when peer-linked from a host)
+  // unless they hold an outgoing link to a target-only machine that needs their card as anchor.
+  const sandboxFolded = new Set<string>();
+  for (const [group, status] of SANDBOX_FOLD_ORDER) {
+    const members = hosts
+      .filter((host) => host.sandbox === status && !outgoingToTarget.has(host.id))
+      .slice()
+      .sort((left, right) => byLabel(left.id, right.id));
+    if (members.length === 0) continue;
+    const memberIds = members.map((host) => host.id);
+    for (const id of memberIds) sandboxFolded.add(id);
+    const edgeIdSet = new Set<string>();
+    for (const id of memberIds) {
+      for (const edgeId of routesOf.get(id) ?? []) edgeIdSet.add(edgeId);
+      for (const edgeId of linksTouching.get(id) ?? []) edgeIdSet.add(edgeId);
+    }
+    const reachable = members.filter((host) =>
+      host.kind === "environment" ? host.phase === "connected" : host.availability === "online",
+    ).length;
+    stacks.push(
+      make(`fold:${group}`, "environments", memberIds, {
+        sources: [],
+        group,
+        edgeIds: [...edgeIdSet],
+        reachable,
+      }),
+    );
+  }
+  const regularHosts = hosts.filter((host) => !sandboxFolded.has(host.id));
+  if (regularHosts.length <= FLEET_FOLD_ENVIRONMENTS_OVER) return stacks;
+  const linked = new Set(links.flatMap((link) => [link.from, link.to]));
   for (const group of FOLD_ORDER) {
-    const memberIds = hosts
+    const memberIds = regularHosts
       .filter((host) => !linked.has(host.id) && foldGroup(host) === group)
       .map((host) => host.id)
       .slice()
@@ -858,7 +925,7 @@ const REGULAR: FleetMetrics = {
   wire: 72,
   pill: 82,
   pillGap: 20,
-  card: 164,
+  card: 184,
   target: 188,
   linkRun: 92,
   laneFirst: 24,
@@ -871,7 +938,7 @@ const COMPACT: FleetMetrics = {
   wire: 28,
   pill: 72,
   pillGap: 14,
-  card: 148,
+  card: 168,
   target: 146,
   linkRun: 36,
   laneFirst: 18,
@@ -884,7 +951,7 @@ const ROOMY: FleetMetrics = {
   wire: 112,
   pill: 88,
   pillGap: 26,
-  card: 180,
+  card: 200,
   target: 220,
   linkRun: 132,
   laneFirst: 24,

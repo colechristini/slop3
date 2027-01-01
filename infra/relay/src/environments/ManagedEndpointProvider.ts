@@ -1237,50 +1237,8 @@ const make = Effect.gen(function* () {
     if (input.expectedStatus !== undefined && allocation.tunnelReleasedAt !== null) {
       return "kept";
     }
-    // Claim before deleting: concurrent provisioning can advance the generation and reuse the tunnel.
-    const claimedGeneration = yield* allocations
-      .claimRelease({
-        userId: input.userId,
-        environmentId: input.environmentId,
-        tunnelId,
-        generation: allocation.generation,
-      })
-      .pipe(
-        Effect.mapError(
-          (cause) =>
-            new ManagedEndpointDeprovisioningFailed({
-              ...input,
-              stage: "claim-release",
-              tunnelId,
-              cause,
-            }),
-        ),
-      );
-    if (claimedGeneration === null) {
-      return "kept";
-    }
-    const confirmTunnelGone = (
-      failure: ManagedEndpointDeprovisioningFailed,
-    ): Effect.Effect<void, ManagedEndpointDeprovisioningFailed> =>
-      tunnels.get(tunnelId).pipe(
-        Effect.andThen(Effect.fail(failure)),
-        Effect.catchTags({
-          ManagedEndpointTunnelClientError: (lookupFailure) =>
-            isManagedEndpointNotFound(lookupFailure.cause) ? Effect.void : Effect.fail(failure),
-        }),
-      );
-    const deleteTunnel = ignoreNotFound(tunnels.delete(tunnelId)).pipe(
-      Effect.mapError(
-        (cause) =>
-          new ManagedEndpointDeprovisioningFailed({
-            ...input,
-            stage: "delete-tunnel",
-            tunnelId,
-            cause,
-          }),
-      ),
-    );
     let tunnelAlreadyGone = false;
+    // Check Cloudflare liveness before claimRelease so awake sandboxes keep their connectorToken.
     if (input.expectedInactiveBefore !== undefined && input.expectedStatus !== undefined) {
       const expectedStatus = input.expectedStatus;
       const inactiveBefore = input.expectedInactiveBefore;
@@ -1325,6 +1283,49 @@ const make = Effect.gen(function* () {
         }
       }
     }
+    // Claim before deleting: concurrent provisioning can advance the generation and reuse the tunnel.
+    const claimedGeneration = yield* allocations
+      .claimRelease({
+        userId: input.userId,
+        environmentId: input.environmentId,
+        tunnelId,
+        generation: allocation.generation,
+      })
+      .pipe(
+        Effect.mapError(
+          (cause) =>
+            new ManagedEndpointDeprovisioningFailed({
+              ...input,
+              stage: "claim-release",
+              tunnelId,
+              cause,
+            }),
+        ),
+      );
+    if (claimedGeneration === null) {
+      return "kept";
+    }
+    const confirmTunnelGone = (
+      failure: ManagedEndpointDeprovisioningFailed,
+    ): Effect.Effect<void, ManagedEndpointDeprovisioningFailed> =>
+      tunnels.get(tunnelId).pipe(
+        Effect.andThen(Effect.fail(failure)),
+        Effect.catchTags({
+          ManagedEndpointTunnelClientError: (lookupFailure) =>
+            isManagedEndpointNotFound(lookupFailure.cause) ? Effect.void : Effect.fail(failure),
+        }),
+      );
+    const deleteTunnel = ignoreNotFound(tunnels.delete(tunnelId)).pipe(
+      Effect.mapError(
+        (cause) =>
+          new ManagedEndpointDeprovisioningFailed({
+            ...input,
+            stage: "delete-tunnel",
+            tunnelId,
+            cause,
+          }),
+      ),
+    );
     const released = yield* allocations
       .withClaimedTunnel(
         {

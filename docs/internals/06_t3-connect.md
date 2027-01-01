@@ -52,13 +52,21 @@ including webhook retries with the same delivery ID. Held deliveries are signed 
 - When Cloudflare refuses a provision because the zone's DNS records or the account's tunnels are
   full, release the recoverable endpoint whose tunnel has been down longest and retry. Evictions
   mark the release on the claimed generation, so concurrent links never share a victim.
-- Links an sbxctl control plane makes with the service link secret are sandbox links, unlinked like
-  a user unlink once unused (no successful connect or applied publish) for the retention period
-  ([`StaleSandboxLinks.ts`](../../infra/relay/src/environments/StaleSandboxLinks.ts)). Who linked
-  decides, not what the host claims, so a person's own machine is never swept. On a wake, sbxctl
-  asks `GET /v1/client/environment-links/:environmentId` (the only read the service link secret
-  allows; it answers only `linked`) and pairs again when the relay no longer holds the link. A
-  freshly woken server still reports its old link until its first relay call is refused.
+- Links an sbxctl control plane makes with the service link secret are sandbox links. Idle cleanup
+  runs in two tiers ([`StaleSandboxLinks.ts`](../../infra/relay/src/environments/StaleSandboxLinks.ts)):
+  once unused (no successful connect or applied publish) for the retention period, or immediately
+  when sbxctl calls `DELETE /v1/client/environment-links/:environmentId/tunnel` on sleep, the relay
+  releases the Cloudflare tunnel and DNS record (`tunnelReleasedAt`) while keeping the link row
+  dormant and freeing tunnel capacity. Clients see `linkKind`, `tunnelReleased`, and optional
+  `sandbox` metadata in `listEnvironments`, and status checks return `offline` with
+  `offlineReason: "tunnel_released"` instead of probing upstream or returning `403`. Only after the
+  longer dormant retention (default 90 days) does the relay revoke the link and delete its
+  allocation and credentials. Who linked decides, not what the host claims, so a person's own
+  machine is never swept; links from before the relay recorded it were classified once by their
+  `sbx-<name>` label. On a wake, sbxctl asks `GET /v1/client/environment-links/:environmentId` (the
+  only read the service link secret allows alongside tunnel release, and it answers only `linked`)
+  and pairs again when the relay no longer holds the link. A freshly woken server still reports its
+  old link until its first relay call is refused.
 - Host request codes identify machines only. Recheck verified email on decisions. Bind approval
   to the displayed host key and approving account even if the address moves. Consume before
   linking. Failure needs fresh approval. Rejection and expiry never refund network limits.

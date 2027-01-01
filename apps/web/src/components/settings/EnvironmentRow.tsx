@@ -7,6 +7,7 @@ import {
 import type { EnvironmentMachineKind } from "@t3tools/contracts/environment";
 import type { DesktopSshEnvironmentTarget } from "@t3tools/contracts/ipc";
 import * as Option from "effect/Option";
+import { BoxIcon } from "lucide-react";
 import { mSource, msg, useMessages } from "gt-react";
 import type { ReactNode } from "react";
 
@@ -78,6 +79,7 @@ export function EnvironmentTransportLabel(props: {
 
 export function EnvironmentRow({
   kind,
+  isSandbox = false,
   label,
   subtitle,
   below,
@@ -87,6 +89,7 @@ export function EnvironmentRow({
   children,
 }: {
   readonly kind: EnvironmentMachineKind;
+  readonly isSandbox?: boolean;
   readonly label: string;
   readonly subtitle: ReactNode;
   readonly below?: ReactNode;
@@ -103,11 +106,18 @@ export function EnvironmentRow({
       )}
     >
       {/* Dim only identity so switched-off controls remain readable and distinct from disabled controls. */}
-      <EnvironmentMachineIcon
-        aria-hidden
-        kind={kind}
-        className={cn("size-4 text-muted-foreground", dimmed && "opacity-60")}
-      />
+      {isSandbox ? (
+        <BoxIcon
+          aria-hidden
+          className={cn("size-4 text-muted-foreground", dimmed && "opacity-60")}
+        />
+      ) : (
+        <EnvironmentMachineIcon
+          aria-hidden
+          kind={kind}
+          className={cn("size-4 text-muted-foreground", dimmed && "opacity-60")}
+        />
+      )}
       <div className={cn("min-w-0", dimmed && "opacity-60")}>
         <p
           className="truncate text-left text-sm font-medium text-foreground"

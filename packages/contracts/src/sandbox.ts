@@ -1,5 +1,7 @@
 import * as Schema from "effect/Schema";
 
+import { EnvironmentId } from "./baseSchemas.ts";
+
 export const SANDBOX_CREATED_BY_TAG_KEY = "created-by";
 export const SANDBOX_CREATED_BY_TAG_VALUE = "t3";
 
@@ -18,6 +20,17 @@ export const SandboxRetentionDays = Schema.Int.check(
 export const SandboxConnectionRetentionDays = Schema.NullOr(SandboxRetentionDays);
 export type SandboxConnectionRetentionDays = typeof SandboxConnectionRetentionDays.Type;
 export const DEFAULT_SANDBOX_CONNECTION_RETENTION_DAYS = 3;
+export const DEFAULT_SANDBOX_DORMANT_LINK_REVOKE_DAYS = 90;
+export const DEFAULT_DELETED_SANDBOX_ARCHIVE_RETENTION_DAYS = 90;
+
+export const SandboxAuthority = Schema.Union([
+  Schema.Struct({ kind: Schema.Literal("control-plane"), url: Schema.String }),
+  Schema.Struct({ kind: Schema.Literal("host-environment"), hostEnvironmentId: EnvironmentId }),
+]);
+export type SandboxAuthority = typeof SandboxAuthority.Type;
+
+export const SandboxCatalogLifecycle = Schema.Literals(["awake", "asleep", "deleted"]);
+export type SandboxCatalogLifecycle = typeof SandboxCatalogLifecycle.Type;
 
 export const SandboxState = Schema.Literals(["awake", "asleep"]);
 export type SandboxState = typeof SandboxState.Type;
@@ -73,6 +86,17 @@ export const SandboxSleepThreadSnapshot = Schema.Struct({
 });
 export type SandboxSleepThreadSnapshot = typeof SandboxSleepThreadSnapshot.Type;
 
+export const SandboxCatalogMetadata = Schema.Struct({
+  authority: Schema.optionalKey(SandboxAuthority),
+  sandboxName: Schema.String,
+  profile: Schema.optionalKey(Schema.String),
+  repo: Schema.optionalKey(Schema.String),
+  workspaceRoot: Schema.optionalKey(Schema.String),
+  lifecycle: SandboxCatalogLifecycle,
+  sleepThreads: Schema.optionalKey(Schema.Array(SandboxSleepThreadSnapshot)),
+});
+export type SandboxCatalogMetadata = typeof SandboxCatalogMetadata.Type;
+
 export const SandboxEntry = Schema.Struct({
   name: Schema.String,
   profile: Schema.String,
@@ -87,12 +111,20 @@ export const SandboxEntry = Schema.Struct({
   hasSshPlugin: Schema.Boolean,
   hasS3Plugin: Schema.optional(Schema.Boolean),
   provider: Schema.optional(Schema.NullOr(Schema.String)),
+  environmentId: Schema.optional(Schema.NullOr(Schema.String)),
   s3EnvironmentId: Schema.optional(Schema.NullOr(Schema.String)),
   tags: Schema.optional(Schema.Record(Schema.String, Schema.String)),
   urls: Schema.optional(Schema.Array(SandboxPublishedUrl)),
   sleepThreads: Schema.optional(Schema.Array(SandboxSleepThreadSnapshot)),
 });
 export type SandboxEntry = typeof SandboxEntry.Type;
+
+export function sandboxCanonicalEnvironmentId(
+  sandbox: Pick<SandboxEntry, "environmentId" | "s3EnvironmentId">,
+): EnvironmentId | null {
+  const raw = (sandbox.environmentId ?? sandbox.s3EnvironmentId)?.trim();
+  return raw ? (raw as EnvironmentId) : null;
+}
 
 /**
  * An sbxctl control plane (`sbx serve`), which every sandbox request goes to: its address, and the
@@ -410,6 +442,7 @@ export const SandboxStoredSession = Schema.Struct({
   harness: Schema.String,
   sandbox: Schema.String,
   person: Schema.String,
+  environmentId: Schema.optional(Schema.String),
   repo: Schema.optional(Schema.String),
   updatedAt: Schema.String,
   branch: Schema.optional(Schema.String),

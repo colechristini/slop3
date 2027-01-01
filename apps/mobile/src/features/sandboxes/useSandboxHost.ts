@@ -4,7 +4,7 @@ import * as AsyncResult from "effect/reactivity/AsyncResult";
 
 import { useEnvironments } from "../../state/environments";
 import { mobilePreferencesAtom } from "../../state/preferences";
-import { failedSandboxHostsAtom } from "../../state/sandbox";
+import { failedSandboxHostsAtom, useSandboxEnvironmentIds } from "../../state/sandbox";
 import { resolveSandboxHost } from "./sandbox-presentation";
 
 /** The sandbox preferences this device has saved, empty until they load. */
@@ -19,7 +19,6 @@ export function useSandboxPreferences() {
     defaultProfile,
     defaultProfileOverride: defaultProfile.trim() || null,
     hostEnvironmentId: saved.sandboxHostEnvironmentId,
-    sandboxEnvironments: saved.sandboxEnvironments ?? {},
     sandboxProfileByProject: saved.sandboxProfileByProject ?? {},
   };
 }
@@ -32,12 +31,13 @@ export function useSandboxPreferences() {
  */
 export function useSandboxHost() {
   const { environments } = useEnvironments();
-  const { controlPlaneUrl, hostEnvironmentId, sandboxEnvironments } = useSandboxPreferences();
+  const { controlPlaneUrl, hostEnvironmentId } = useSandboxPreferences();
+  const sandboxEnvironmentIds = useSandboxEnvironmentIds();
   const controlPlane = normalizeSandboxControlPlaneUrl(controlPlaneUrl);
   const selection = {
     environments,
     preferredEnvironmentId: hostEnvironmentId,
-    sandboxEnvironments,
+    sandboxEnvironmentIds,
     controlPlaneUrl: controlPlane,
   };
   // In direct mode no environment is asked, so none needs to be tried.

@@ -45,7 +45,7 @@ import { SegmentedControl } from "../../components/ui/SegmentedControl";
 import { ScreenScrollView } from "../../components/ui/ScreenScrollView";
 import { NewTaskSandboxSection } from "../sandboxes/NewTaskSandboxSection";
 import { useNewTaskSandbox } from "../sandboxes/useNewTaskSandbox";
-import { useSandboxPreferences } from "../sandboxes/useSandboxHost";
+import { useSandboxEnvironmentIds } from "../../state/sandbox";
 import { checkoutNewTaskBranch } from "./checkout-new-task-branch";
 import { filterNewTaskBranches } from "./new-task-context-presentation";
 import { useDebouncedValue, usePaginatedBranches } from "../../state/queries";
@@ -222,7 +222,7 @@ export function NewTaskEnvironmentPickerRouteScreen({
   const { onSetEnvironmentPinned } = useRemoteConnections();
   const navigation = useNavigation();
   const insets = useSafeAreaInsets();
-  const { sandboxEnvironments } = useSandboxPreferences();
+  const sandboxEnvironmentIds = useSandboxEnvironmentIds();
   const sandbox = useNewTaskSandbox();
   const [tab, setTab] = useState<RunTab>(route.params?.initialTab ?? "connections");
   const [reviewed, setReviewed] = useState(tab === "new");
@@ -234,7 +234,9 @@ export function NewTaskEnvironmentPickerRouteScreen({
   const sandboxesListed = sandbox.available;
   // A connected sandbox is listed (and checked) under Sandboxes, so not again as a machine.
   const machines = sandboxesListed
-    ? flow.environments.filter((environment) => !(environment.environmentId in sandboxEnvironments))
+    ? flow.environments.filter(
+        (environment) => !sandboxEnvironmentIds.has(environment.environmentId),
+      )
     : flow.environments;
   const pinnedEnvironments = machines.filter((environment) => environment.isPinned);
   const otherEnvironments = machines.filter((environment) => !environment.isPinned);

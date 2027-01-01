@@ -1,4 +1,5 @@
 import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { SandboxCatalogMetadata } from "@t3tools/contracts/sandbox";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -42,6 +43,12 @@ const StoredHeaderAddress = Schema.Struct({
 // Leases and hotspots give a machine new addresses. The older ones only cost a ticket request.
 const MAX_HEADER_ADDRESSES_PER_ENVIRONMENT = 8;
 
+export const StoredSandboxCatalogEntry = Schema.Struct({
+  environmentId: EnvironmentId,
+  sandbox: SandboxCatalogMetadata,
+});
+export type StoredSandboxCatalogEntry = typeof StoredSandboxCatalogEntry.Type;
+
 export const ConnectionCatalogDocument = Schema.Struct({
   schemaVersion: Schema.Literal(1),
   targets: Schema.Array(PersistedConnectionTarget),
@@ -66,6 +73,7 @@ export const ConnectionCatalogDocument = Schema.Struct({
   connectionActivity: Schema.optionalKey(Schema.Array(StoredConnectionActivity)),
   /** What `HeaderAddressStore` keeps. */
   headerAddresses: Schema.optionalKey(Schema.Array(StoredHeaderAddress)),
+  sandboxBindings: Schema.optionalKey(Schema.Array(StoredSandboxCatalogEntry)),
 });
 export type ConnectionCatalogDocument = typeof ConnectionCatalogDocument.Type;
 
@@ -245,6 +253,15 @@ export function removeConnectionFromCatalog(
     return {
       // Added again it is a new machine, neither switched off nor pinned.
       ...setConnectionPinnedInCatalog(switchedOn, environmentId, false),
+      ...(next.sandboxBindings === undefined
+        ? {}
+        : {
+            sandboxBindings: removeCatalogValue(
+              next.sandboxBindings,
+              (value) => value.environmentId,
+              environmentId,
+            ),
+          }),
       unlistedEnvironmentIds: [
         ...(next.unlistedEnvironmentIds ?? []).filter((id) => id !== environmentId),
         environmentId,
@@ -277,6 +294,15 @@ export function removeConnectionFromCatalog(
       : {
           connectionActivity: removeCatalogValue(
             next.connectionActivity,
+            (value) => value.environmentId,
+            environmentId,
+          ),
+        }),
+    ...(next.sandboxBindings === undefined
+      ? {}
+      : {
+          sandboxBindings: removeCatalogValue(
+            next.sandboxBindings,
             (value) => value.environmentId,
             environmentId,
           ),
@@ -452,5 +478,43 @@ export function setConnectionActivityInCatalog(
       (value) => value.environmentId,
       activity,
     ),
+  };
+}
+
+export function sandboxBindingsFromCatalog(
+  document: ConnectionCatalogDocument,
+): ReadonlyMap<EnvironmentId, SandboxCatalogMetadata> {
+  return new Map(
+    (document.sandboxBindings ?? []).map((entry) => [entry.environmentId, entry.sandbox]),
+  );
+}
+
+/** Saves or clears sandbox lifecycle metadata for a registered environment. */
+export function setSandboxMetadataInCatalog(
+  document: ConnectionCatalogDocument,
+  environmentId: EnvironmentId,
+  sandbox: SandboxCatalogMetadata | null,
+): ConnectionCatalogDocument {
+  const existing = document.sandboxBindings ?? [];
+  if (sandbox === null) {
+    if (!existing.some((entry) => entry.environmentId === environmentId)) {
+      return document;
+    }
+    const next = removeCatalogValue(existing, (value) => value.environmentId, environmentId);
+    if (next.length === 0) {
+      const { sandboxBindings: _removed, ...rest } = document;
+      return rest;
+    }
+    return { ...document, sandboxBindings: next };
+  }
+  if (!document.targets.some((target) => target.environmentId === environmentId)) {
+    return document;
+  }
+  return {
+    ...document,
+    sandboxBindings: replaceCatalogValue(existing, (value) => value.environmentId, {
+      environmentId,
+      sandbox,
+    }),
   };
 }

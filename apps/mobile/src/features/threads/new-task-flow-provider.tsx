@@ -118,7 +118,7 @@ import {
   type WorktreeRepositoryChoice,
   type WorktreeRepositorySelection,
 } from "@t3tools/client-runtime/state/thread-repositories";
-import { useSandboxPreferences } from "../sandboxes/useSandboxHost";
+import { liveSandboxNamesByEnvironmentIdAtom } from "../../state/sandbox";
 
 type WorkspaceMode = "local" | "worktree";
 
@@ -259,11 +259,11 @@ export function NewTaskFlowProvider(
   const messages = useMessages();
   const { savedConnectionsById } = useSavedRemoteConnections();
   // A sandbox's server names itself after its container; the draft names it after the sandbox.
-  const { sandboxEnvironments } = useSandboxPreferences();
+  const sandboxNames = useAtomValue(liveSandboxNamesByEnvironmentIdAtom);
   const sandboxNameScript = useAtomValue(sandboxNameScriptAtom);
   const environmentDisplayLabels = useSavedEnvironmentLabels();
   const environmentDisplayLabel = (environmentId: EnvironmentId, label: string) => {
-    const sandboxName = sandboxEnvironments[environmentId];
+    const sandboxName = sandboxNames.get(environmentId);
     return sandboxName === undefined
       ? (environmentDisplayLabels.get(environmentId) ?? label)
       : displaySandboxName(sandboxName, sandboxNameScript);

@@ -715,7 +715,7 @@ export const BranchToolbarRunTargetSelector = memo(function BranchToolbarRunTarg
           {controlPlaneUrl.replace(/^https?:\/\//, "")}
         </div>
         <p className="text-muted-foreground">
-          <T>Sign in at the control plane&apos;s sign-in page to use its profiles.</T>
+          <T>Sign in to access this control plane&apos;s profiles and sandboxes.</T>
         </p>
         <ControlPlaneSignInButton environmentId={sandboxHostEnvironmentId} url={controlPlaneUrl} />
       </div>

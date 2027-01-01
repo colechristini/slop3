@@ -1,6 +1,9 @@
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
-import type { RelayEnvironmentStatusResponse } from "@t3tools/contracts/relay";
-import { sandboxNameFromLabel } from "@t3tools/contracts/sandbox";
+import type {
+  RelayClientEnvironmentRecord,
+  RelayEnvironmentStatusResponse,
+} from "@t3tools/contracts/relay";
+import { type SandboxCatalogMetadata, sandboxNameFromLabel } from "@t3tools/contracts/sandbox";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -18,6 +21,7 @@ import * as ConnectionOnboarding from "./onboarding.ts";
 import { connectionRoutes, hasRelayRoute, isRelayLearnedRoute } from "./routes.ts";
 import * as PlatformConnectionSource from "../platform/source.ts";
 import * as RelayEnvironmentDiscovery from "../relay/discovery.ts";
+import { isSandboxRelayEnvironment, sameSandboxCatalogMetadata } from "../state/sandboxLogic.ts";
 import * as RemoteEnvironmentAuthorization from "../authorization/service.ts";
 import * as RpcSession from "../rpc/session.ts";
 
@@ -74,6 +78,37 @@ const watchDiscoveredCompatibility = Effect.fn("connection.watchDiscoveredCompat
   },
 );
 
+function sandboxMetadataFromDiscovered(
+  environment: RelayClientEnvironmentRecord,
+  existing: SandboxCatalogMetadata | undefined,
+  lifecycle: SandboxCatalogMetadata["lifecycle"],
+): SandboxCatalogMetadata | null {
+  const isSandbox = isSandboxRelayEnvironment(environment) || existing !== undefined;
+  if (!isSandbox) return null;
+  const controlPlaneUrl = environment.sandbox?.controlPlaneUrl?.trim().replace(/\/+$/, "");
+  const authority =
+    controlPlaneUrl && controlPlaneUrl.length > 0
+      ? ({ kind: "control-plane", url: controlPlaneUrl } as const)
+      : existing?.authority;
+  const sandboxName =
+    environment.sandbox?.sandboxName ??
+    existing?.sandboxName ??
+    sandboxNameFromLabel(environment.label) ??
+    environment.label;
+  const profile = environment.sandbox?.profile ?? existing?.profile;
+  return {
+    ...(authority === undefined ? {} : { authority }),
+    sandboxName,
+    ...(profile === undefined ? {} : { profile }),
+    ...(existing?.repo === undefined ? {} : { repo: existing.repo }),
+    ...(existing?.workspaceRoot === undefined ? {} : { workspaceRoot: existing.workspaceRoot }),
+    lifecycle,
+    ...(lifecycle === "asleep" && existing?.sleepThreads !== undefined
+      ? { sleepThreads: existing.sleepThreads }
+      : {}),
+  };
+}
+
 /**
  * Cuts a T3 Connect environment's retry backoff short once a fresh discovery health check
  * confirms the host is online again, such as when the user refocuses the app.
@@ -112,6 +147,16 @@ const wakeBackedOffDiscoveredEnvironments = Effect.fn(
               EnvironmentNotRegisteredError: () => Effect.undefined,
             }),
           );
+          if (saved.sandbox?.lifecycle === "asleep" && connectionState?.phase !== "connected") {
+            yield* registry
+              .setSandboxMetadata(environmentId, { ...saved.sandbox, lifecycle: "awake" })
+              .pipe(
+                Effect.catchTags({
+                  EnvironmentNotRegisteredError: () => Effect.void,
+                  ConnectionPersistenceError: () => Effect.void,
+                }),
+              );
+          }
           if (
             connectionState?.phase === "backoff" ||
             (connectionState?.phase === "blocked" &&
@@ -153,24 +198,86 @@ const adoptDiscoveredEnvironments = Effect.fn("connection.adoptDiscoveredEnviron
           const saved = yield* SubscriptionRef.get(registry.entries);
           for (const { environment, availability, status } of current.environments.values()) {
             const environmentId = environment.environmentId;
+            const existing = saved.get(environmentId);
+            if (existing !== undefined) {
+              if (
+                environment.tunnelReleased === true &&
+                existing.sandbox?.lifecycle !== "deleted"
+              ) {
+                const next = sandboxMetadataFromDiscovered(environment, existing.sandbox, "asleep");
+                if (next !== null && !sameSandboxCatalogMetadata(existing.sandbox, next)) {
+                  yield* registry.setSandboxMetadata(environmentId, next).pipe(
+                    Effect.catch((error) =>
+                      Effect.logWarning("Could not mark a released relay sandbox dormant.", {
+                        environmentId,
+                        error,
+                      }),
+                    ),
+                  );
+                }
+              } else if (availability === "online" && existing.sandbox?.lifecycle === "asleep") {
+                const next = sandboxMetadataFromDiscovered(environment, existing.sandbox, "awake");
+                if (next !== null && !sameSandboxCatalogMetadata(existing.sandbox, next)) {
+                  yield* registry.setSandboxMetadata(environmentId, next).pipe(
+                    Effect.catch((error) =>
+                      Effect.logWarning("Could not mark an online relay sandbox awake.", {
+                        environmentId,
+                        error,
+                      }),
+                    ),
+                  );
+                }
+              } else if (
+                (environment.linkKind === "sandbox" || environment.sandbox !== undefined) &&
+                existing.sandbox === undefined
+              ) {
+                const next = sandboxMetadataFromDiscovered(
+                  environment,
+                  undefined,
+                  environment.tunnelReleased === true ? "asleep" : "awake",
+                );
+                if (next !== null) {
+                  yield* registry.setSandboxMetadata(environmentId, next).pipe(
+                    Effect.catch((error) =>
+                      Effect.logWarning("Could not save discovered relay sandbox metadata.", {
+                        environmentId,
+                        error,
+                      }),
+                    ),
+                  );
+                }
+              }
+              continue;
+            }
             // A machine saved over another route gets no T3 Connect route. An incompatible host
             // is saved when a later health check accepts it.
             const descriptor = Option.getOrUndefined(status)?.descriptor;
+            const isDiscoveredSandbox = isSandboxRelayEnvironment(environment);
+            const canAdoptDormantSandbox =
+              isDiscoveredSandbox &&
+              environment.tunnelReleased === true &&
+              environment.sandbox !== undefined;
             if (
-              saved.has(environmentId) ||
               availability === "checking" ||
-              (availability !== "online" && sandboxNameFromLabel(environment.label) !== null) ||
+              (availability !== "online" && isDiscoveredSandbox && !canAdoptDormantSandbox) ||
               (descriptor !== undefined &&
                 orchestrationProtocolCompatibilityError(descriptor) !== null)
             ) {
               continue;
             }
+            const sandbox = isDiscoveredSandbox
+              ? sandboxMetadataFromDiscovered(
+                  environment,
+                  undefined,
+                  availability === "online" ? "awake" : "asleep",
+                )
+              : null;
             yield* registry
               .register(
                 new RelayConnectionRegistration({
                   target: new RelayConnectionTarget({ environmentId, label: environment.label }),
                 }),
-                { adopt: generation },
+                { adopt: generation, ...(sandbox === null ? {} : { sandbox }) },
               )
               .pipe(
                 Effect.catch((error) =>

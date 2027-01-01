@@ -624,8 +624,8 @@ function HostSandboxes(props: {
                           defaultProfileOverride ??
                           (status.data.defaultProfile
                             ? controlPlane
-                              ? gt`Control plane (${{ profile: status.data.defaultProfile }})`
-                              : gt`Host (${{ profile: status.data.defaultProfile }})`
+                              ? gt`${{ profile: status.data.defaultProfile }} (control plane default)`
+                              : gt`${{ profile: status.data.defaultProfile }} (host default)`
                             : controlPlane
                               ? gt`Control plane default`
                               : gt`Host default`)

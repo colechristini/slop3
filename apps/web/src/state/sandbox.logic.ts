@@ -21,12 +21,8 @@ import {
   type ServerProviderSlashCommand,
 } from "@t3tools/contracts/server";
 import {
-  catalogEntryLabels,
-  catalogEntrySshHosts,
-  collectMatchedSandboxEnvironmentIds,
   extractSandboxNameFromCatalogEntry,
   findMatchingSandboxEnvironmentIds,
-  findSandboxEntryForEnvironment,
   formatSandboxDisplayLabel,
   isSandboxAsleepErrorMessage,
   isSandboxCatalogEntry,
@@ -36,9 +32,7 @@ import {
   partitionSandboxesByStatus,
   partitionT3Sandboxes,
   resolveSandboxSleepState,
-  sandboxLabelsForEntry,
   selectDisconnectedConnectableSandboxes,
-  shouldRefreshSandboxStatusOnDisconnect,
   summarizeSandboxUsage,
   type SandboxOwnerIdentity,
   type SandboxSleepState,
@@ -56,10 +50,8 @@ import {
 import type { MessageResolver } from "../i18n/messages";
 
 export {
-  collectMatchedSandboxEnvironmentIds,
   extractSandboxNameFromCatalogEntry,
   findMatchingSandboxEnvironmentIds,
-  findSandboxEntryForEnvironment,
   formatSandboxDisplayLabel,
   isSandboxAsleepErrorMessage,
   isSandboxCatalogEntry,
@@ -69,17 +61,12 @@ export {
   partitionT3Sandboxes,
   resolveSandboxSleepState,
   selectDisconnectedConnectableSandboxes,
-  shouldRefreshSandboxStatusOnDisconnect,
   summarizeSandboxUsage,
   type SandboxOwnerIdentity,
   type SandboxSleepState,
   type SandboxUsageSummary,
 };
 
-export const SANDBOX_ENVIRONMENT_IDS_STORAGE_KEY = "t3code:sandbox-environment-ids:v1";
-export const SANDBOX_ENVIRONMENT_NAMES_STORAGE_KEY = "t3code:sandbox-environment-names:v1";
-export const DELETED_SANDBOX_ENVIRONMENT_IDS_STORAGE_KEY =
-  "t3code:deleted-sandbox-environment-ids:v1";
 export const LAST_USED_NON_SANDBOX_ENVIRONMENT_STORAGE_KEY =
   "t3code:last-used-non-sandbox-environment:v1";
 
@@ -117,95 +104,6 @@ function projectRepoIdentifier(project: EnvironmentProject): string | null {
     project.repositoryIdentity?.locator.remoteUrl ??
     project.repositoryIdentity?.webUrl;
   return normalizeRepoIdentifier(remoteUrl);
-}
-
-export function findDeletedSandboxEnvironmentIds(input: {
-  readonly catalogEntries: ReadonlyMap<EnvironmentId, ConnectionCatalogEntry>;
-  readonly liveSandboxes: ReadonlyArray<
-    Pick<SandboxEntry, "name" | "sshHost" | "s3EnvironmentId"> & {
-      readonly profile?: string | null | undefined;
-    }
-  >;
-  readonly hostEnvironmentId?: EnvironmentId | null;
-  readonly persistedSandboxIds?: ReadonlySet<EnvironmentId>;
-  readonly persistedSandboxNames?: ReadonlyMap<EnvironmentId, string>;
-  readonly activeEnvironmentIds?: ReadonlySet<EnvironmentId>;
-}): EnvironmentId[] {
-  const liveNames = new Set(input.liveSandboxes.map((sandbox) => sandbox.name));
-  const liveSshHosts = new Set(
-    input.liveSandboxes.flatMap((sandbox) => (sandbox.sshHost ? [sandbox.sshHost] : [])),
-  );
-  const liveEnvironmentIds = new Set(
-    input.liveSandboxes.flatMap((sandbox) =>
-      sandbox.s3EnvironmentId ? [sandbox.s3EnvironmentId as EnvironmentId] : [],
-    ),
-  );
-  const liveLabels = new Set<string>();
-  for (const sandbox of input.liveSandboxes) {
-    for (const label of sandboxLabelsForEntry(sandbox)) {
-      liveLabels.add(label);
-    }
-  }
-  const deleted: EnvironmentId[] = [];
-  for (const [environmentId, entry] of input.catalogEntries) {
-    if (environmentId === input.hostEnvironmentId) continue;
-    if (entry.target._tag === "PrimaryConnectionTarget") continue;
-    if (input.activeEnvironmentIds?.has(environmentId)) continue;
-    const extractedName = extractSandboxNameFromCatalogEntry(entry);
-    const persistedName = input.persistedSandboxNames?.get(environmentId)?.trim() || null;
-    const isPersistedSandbox = input.persistedSandboxIds?.has(environmentId) === true;
-    if (extractedName === null && !isPersistedSandbox && persistedName === null) continue;
-    const candidateNames = new Set<string>();
-    if (persistedName !== null) candidateNames.add(persistedName);
-    if (extractedName !== null) candidateNames.add(extractedName);
-    if (isPersistedSandbox) {
-      const formattedLabel = formatSandboxDisplayLabel(entry.target.label);
-      if (formattedLabel !== null) candidateNames.add(formattedLabel);
-    }
-    const isLive =
-      liveEnvironmentIds.has(environmentId) ||
-      [...candidateNames].some((name) => liveNames.has(name) || liveSshHosts.has(`sbx-${name}`)) ||
-      catalogEntryLabels(entry).some((label) => liveLabels.has(label)) ||
-      catalogEntrySshHosts(entry).some((host) => liveSshHosts.has(host));
-    if (!isLive) {
-      deleted.push(environmentId);
-    }
-  }
-  return deleted;
-}
-
-export function collectSandboxEnvironmentIds(input: {
-  readonly catalogEntries: ReadonlyMap<EnvironmentId, ConnectionCatalogEntry>;
-  readonly persistedSandboxIds: Iterable<EnvironmentId>;
-  readonly matchedSandboxEnvironmentIds?: Iterable<EnvironmentId> | undefined;
-  readonly localEnvironmentId?: EnvironmentId | null;
-}): Set<EnvironmentId> {
-  const result = new Set<EnvironmentId>();
-  const hasCatalog = input.catalogEntries.size > 0;
-
-  for (const id of input.persistedSandboxIds) {
-    if (!hasCatalog || input.catalogEntries.has(id)) {
-      result.add(id);
-    }
-  }
-
-  for (const [environmentId, entry] of input.catalogEntries) {
-    if (isSandboxCatalogEntry(entry)) {
-      result.add(environmentId);
-    }
-  }
-
-  if (input.matchedSandboxEnvironmentIds) {
-    for (const id of input.matchedSandboxEnvironmentIds) {
-      result.add(id);
-    }
-  }
-
-  if (input.localEnvironmentId) {
-    result.delete(input.localEnvironmentId);
-  }
-
-  return result;
 }
 
 /**
@@ -370,23 +268,6 @@ export function resolvePreferredNewThreadProjectRef(input: {
   }
 
   return input.projectRef;
-}
-
-/**
- * Formats an environment or sandbox label for compact UI badges by removing any leading
- * `"sbx "` catalog prefix and returning `null` when blank.
- */
-/**
- * Determines whether a deleted sandbox environment can be removed from the connection catalog.
- * Disabled entries, and enabled ones holding no threads this client knows of, are removed. A
- * deleted sandbox never connects, so a shell that never loaded means no threads, not unknown.
- * One still holding cached threads is kept, paused, so its chat history stays readable.
- */
-export function shouldForgetDeletedSandboxEnvironment(input: {
-  readonly enabled: boolean;
-  readonly threadCount: number;
-}): boolean {
-  return !input.enabled || input.threadCount === 0;
 }
 
 /**

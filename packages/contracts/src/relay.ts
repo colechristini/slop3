@@ -342,6 +342,16 @@ export const RelayEnvironmentLinkChallengeResponse = Schema.Struct({
 export type RelayEnvironmentLinkChallengeResponse =
   typeof RelayEnvironmentLinkChallengeResponse.Type;
 
+export const RelayEnvironmentLinkKind = Schema.Literals(["sandbox", "manual"]);
+export type RelayEnvironmentLinkKind = typeof RelayEnvironmentLinkKind.Type;
+
+export const RelaySandboxLinkMetadata = Schema.Struct({
+  sandboxName: TrimmedNonEmptyString,
+  profile: Schema.optional(TrimmedNonEmptyString),
+  controlPlaneUrl: Schema.optional(TrimmedNonEmptyString),
+});
+export type RelaySandboxLinkMetadata = typeof RelaySandboxLinkMetadata.Type;
+
 export const RelayEnvironmentLinkRequest = Schema.Struct({
   deviceId: Schema.optional(
     TrimmedNonEmptyString.annotate({
@@ -360,6 +370,7 @@ export const RelayEnvironmentLinkRequest = Schema.Struct({
         "Set by a host that links itself again on restart. The relay refuses when the account no longer has the link, so a restart cannot undo a removal.",
     }),
   ),
+  sandbox: Schema.optional(RelaySandboxLinkMetadata),
 }).annotate({ description: "Links an authenticated cloud user to a T3 environment." });
 export type RelayEnvironmentLinkRequest = typeof RelayEnvironmentLinkRequest.Type;
 
@@ -791,6 +802,9 @@ export const RelayClientEnvironmentRecord = Schema.Struct({
   label: TrimmedNonEmptyString,
   endpoint: RelayManagedEndpoint,
   linkedAt: TrimmedNonEmptyString,
+  linkKind: Schema.optional(RelayEnvironmentLinkKind),
+  tunnelReleased: Schema.optional(Schema.Boolean),
+  sandbox: Schema.optional(RelaySandboxLinkMetadata),
 });
 export type RelayClientEnvironmentRecord = typeof RelayClientEnvironmentRecord.Type;
 

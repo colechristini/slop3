@@ -29,9 +29,11 @@ import {
   putRemoteDpopTokenInCatalog,
   registerConnectionInCatalog,
   removeConnectionFromCatalog,
+  sandboxBindingsFromCatalog,
   setConnectionEnabledInCatalog,
   setConnectionPinnedInCatalog,
   setLastConnectedRouteInCatalog,
+  setSandboxMetadataInCatalog,
 } from "./storageDocument.ts";
 
 const decodeConnectionCatalogDocument = Schema.decodeUnknownEffect(ConnectionCatalogDocument);
@@ -469,5 +471,32 @@ describe("ConnectionCatalogDocument", () => {
         ENVIRONMENT_ID,
       ),
     ).toBeUndefined();
+  });
+
+  it("persists sandboxBindings and clears them on removal or explicit null", () => {
+    const withRelay = registerConnectionInCatalog(
+      EMPTY_CONNECTION_CATALOG_DOCUMENT,
+      new RelayConnectionRegistration({ target: RELAY_TARGET }),
+    );
+    const metadata = {
+      authority: { kind: "control-plane" as const, url: "https://sbx.example.test" },
+      sandboxName: "quiet-falcon",
+      profile: "dev",
+      lifecycle: "asleep" as const,
+      sleepThreads: [{ threadId: "t-1", status: "paused" as const }],
+    };
+    const bound = setSandboxMetadataInCatalog(withRelay, ENVIRONMENT_ID, metadata);
+    const decoded = decodeCatalogDocument(bound);
+    expect(sandboxBindingsFromCatalog(decoded).get(ENVIRONMENT_ID)).toEqual(metadata);
+
+    const unregistered = EnvironmentId.make("missing-env");
+    expect(setSandboxMetadataInCatalog(bound, unregistered, metadata)).toBe(bound);
+
+    expect(
+      sandboxBindingsFromCatalog(setSandboxMetadataInCatalog(bound, ENVIRONMENT_ID, null)).size,
+    ).toBe(0);
+    expect(
+      sandboxBindingsFromCatalog(removeConnectionFromCatalog(bound, ENVIRONMENT_ID)).size,
+    ).toBe(0);
   });
 });

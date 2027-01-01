@@ -4,6 +4,7 @@ import type {
   OrchestrationV2ShellSnapshot,
   OrchestrationV2ThreadDetailSnapshot,
 } from "@t3tools/contracts/orchestrationV2";
+import type { SandboxCatalogMetadata } from "@t3tools/contracts/sandbox";
 import type { ServerConfig } from "@t3tools/contracts/server";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -85,6 +86,10 @@ export class ConnectionTargetStore extends Context.Service<
       ReadonlyMap<EnvironmentId, StoredConnectionActivity>,
       ConnectionPersistenceError
     >;
+    readonly listSandboxMetadata: Effect.Effect<
+      ReadonlyMap<EnvironmentId, SandboxCatalogMetadata>,
+      ConnectionPersistenceError
+    >;
   }
 >()("@t3tools/client-runtime/platform/persistence/ConnectionTargetStore") {}
 
@@ -134,6 +139,10 @@ export class ConnectionRegistrationStore extends Context.Service<
     ) => Effect.Effect<void, ConnectionPersistenceError>;
     readonly setActivity: (
       activity: StoredConnectionActivity,
+    ) => Effect.Effect<void, ConnectionPersistenceError>;
+    readonly setSandboxMetadata: (
+      environmentId: EnvironmentId,
+      sandbox: SandboxCatalogMetadata | null,
     ) => Effect.Effect<void, ConnectionPersistenceError>;
   }
 >()("@t3tools/client-runtime/platform/persistence/ConnectionRegistrationStore") {}

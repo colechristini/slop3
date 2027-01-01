@@ -238,10 +238,6 @@ export interface Preferences {
   readonly sandboxConnectionRetentionDays?: number | null;
   /** The environment whose server sandbox requests go through. Unset picks a connected one. */
   readonly sandboxHostEnvironmentId?: string;
-  /** Saved environments known to be sandboxes, by environment id, with each sandbox's name. */
-  readonly sandboxEnvironments?: Readonly<Record<string, string>>;
-  /** Saved sandbox environment ids known to be deleted on the control plane, kept while local chats remain. */
-  readonly deletedSandboxEnvironmentIds?: readonly string[];
   /** The profile last used for a new sandbox, by project repository (or project id). */
   readonly sandboxProfileByProject?: Readonly<Record<string, string>>;
   readonly useLastProjectForNewThreads?: boolean;
@@ -384,8 +380,6 @@ function sanitizePreferences(parsed: Preferences): Preferences {
     sandboxDefaultProfile?: string;
     sandboxConnectionRetentionDays?: number | null;
     sandboxHostEnvironmentId?: string;
-    sandboxEnvironments?: Readonly<Record<string, string>>;
-    deletedSandboxEnvironmentIds?: readonly string[];
     sandboxProfileByProject?: Readonly<Record<string, string>>;
     useLastProjectForNewThreads?: boolean;
     lastThreadProject?: typeof ThreadProject.Type;
@@ -633,22 +627,6 @@ function sanitizePreferences(parsed: Preferences): Preferences {
   }
   if (typeof parsed.sandboxHostEnvironmentId === "string") {
     preferences.sandboxHostEnvironmentId = parsed.sandboxHostEnvironmentId;
-  }
-  if (typeof parsed.sandboxEnvironments === "object" && parsed.sandboxEnvironments !== null) {
-    preferences.sandboxEnvironments = Object.fromEntries(
-      Object.entries(parsed.sandboxEnvironments).filter(
-        (entry): entry is [string, string] => typeof entry[1] === "string" && entry[1].length > 0,
-      ),
-    );
-  }
-  if (Array.isArray(parsed.deletedSandboxEnvironmentIds)) {
-    preferences.deletedSandboxEnvironmentIds = [
-      ...new Set(
-        parsed.deletedSandboxEnvironmentIds.filter(
-          (id): id is string => typeof id === "string" && id.length > 0,
-        ),
-      ),
-    ];
   }
   if (
     typeof parsed.sandboxProfileByProject === "object" &&

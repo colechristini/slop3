@@ -35,16 +35,21 @@ const select = (input: {
   readonly entries: ReadonlyArray<ReturnType<typeof relay>>;
   readonly activity?: ReadonlyArray<ReturnType<typeof activity>>;
   readonly retentionDays?: number | null;
+  readonly deletedArchiveRetentionDays?: number | null;
   readonly keep?: ReadonlyArray<string>;
   readonly connecting?: ReadonlyArray<string>;
   readonly sandboxIds?: ReadonlyArray<string>;
   readonly gone?: ReadonlyArray<string>;
+  readonly asleep?: ReadonlyArray<string>;
   readonly withThreads?: ReadonlyArray<string>;
 }) =>
   selectStaleSandboxConnections({
     entries: new Map(input.entries),
     activity: new Map(input.activity ?? []),
     retentionDays: input.retentionDays === undefined ? 3 : input.retentionDays,
+    ...(input.deletedArchiveRetentionDays === undefined
+      ? {}
+      : { deletedArchiveRetentionDays: input.deletedArchiveRetentionDays }),
     now: NOW,
     keep: new Set((input.keep ?? []).map((id) => EnvironmentId.make(id))),
     connecting: new Set((input.connecting ?? []).map((id) => EnvironmentId.make(id))),
@@ -55,6 +60,9 @@ const select = (input: {
     ...(input.gone === undefined
       ? {}
       : { isGone: (id: EnvironmentId) => input.gone?.includes(id) === true }),
+    ...(input.asleep === undefined
+      ? {}
+      : { isAsleep: (id: EnvironmentId) => input.asleep?.includes(id) === true }),
   });
 
 describe("selectStaleSandboxConnections", () => {
@@ -124,21 +132,53 @@ describe("selectStaleSandboxConnections", () => {
     expect(result).toEqual({ remove: [], pause: [], stamp: ["legacy"] });
   });
 
-  it("removes a gone sandbox's connection, even one never connected, unless it holds threads", () => {
+  it("removes a gone sandbox's connection unless it holds threads inside the 90-day archive horizon", () => {
     const result = select({
       entries: [
         relay("legacy-gone", "sbx-legacy-gone"),
         relay("new-gone", "sbx-new-gone"),
         relay("history", "sbx-history"),
-        relay("old-history", "sbx-old-history"),
+        relay("ten-day-history", "sbx-ten-day-history"),
+        relay("expired-archive", "sbx-expired-archive"),
       ],
-      activity: [activity("new-gone", 0), activity("history", 1), activity("old-history", 10)],
-      gone: ["legacy-gone", "new-gone", "history", "old-history"],
-      withThreads: ["history", "old-history"],
+      activity: [
+        activity("new-gone", 0),
+        activity("history", 1),
+        activity("ten-day-history", 10),
+        activity("expired-archive", 95),
+      ],
+      gone: ["legacy-gone", "new-gone", "history", "ten-day-history", "expired-archive"],
+      withThreads: ["history", "ten-day-history", "expired-archive"],
     });
-    expect(result.remove).toEqual(["legacy-gone", "new-gone", "old-history"]);
-    // Kept for its threads, it must stop retrying until it ages out.
-    expect(result.pause).toEqual(["history"]);
+    expect(result.remove).toEqual(["legacy-gone", "new-gone", "expired-archive"]);
+    expect(result.pause).toEqual(["history", "ten-day-history"]);
+    expect(result.stamp).toEqual([]);
+  });
+
+  it("keeps asleep sandboxes parked past retentionDays and parks expired idle sandboxes with threads", () => {
+    const result = select({
+      entries: [
+        relay("asleep-old", "Quiet Box", {
+          sandbox: {
+            sandboxName: "quiet-box",
+            lifecycle: "asleep",
+          },
+        }),
+        relay("asleep-flag", "sbx-asleep-flag"),
+        relay("idle-with-threads", "sbx-idle-with-threads"),
+        relay("idle-empty", "sbx-idle-empty"),
+      ],
+      activity: [
+        activity("asleep-old", 120),
+        activity("asleep-flag", 45),
+        activity("idle-with-threads", 15),
+        activity("idle-empty", 15),
+      ],
+      asleep: ["asleep-flag"],
+      withThreads: ["asleep-old", "idle-with-threads"],
+    });
+    expect(result.remove).toEqual(["idle-empty"]);
+    expect(result.pause).toEqual(["asleep-old", "asleep-flag", "idle-with-threads"]);
     expect(result.stamp).toEqual([]);
   });
 

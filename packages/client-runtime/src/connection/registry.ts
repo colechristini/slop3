@@ -2,6 +2,7 @@ import { routineSpan } from "@t3tools/shared/routineSpan";
 import { msg } from "gt-i18n";
 import { translatableDetail } from "../errors/translatable.ts";
 import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { SandboxCatalogMetadata } from "@t3tools/contracts/sandbox";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -41,6 +42,7 @@ import { ConnectionBlockedError } from "./model.ts";
 import * as Persistence from "../platform/persistence.ts";
 import type { StoredConnectionActivity } from "../platform/storageDocument.ts";
 import { selectStaleSandboxConnections } from "./sandboxPruning.ts";
+import { isSandboxCatalogEntry, sameSandboxCatalogMetadata } from "../state/sandboxLogic.ts";
 import * as EnvironmentSupervisor from "./supervisor.ts";
 import * as ConnectionDriver from "./driver.ts";
 import * as ConnectionWakeups from "./wakeups.ts";
@@ -124,6 +126,7 @@ interface RegistrationOptions {
   readonly sshTunnelClaim?: string;
   readonly adopt?: number;
   readonly directPairing?: { readonly generation: number; readonly routeId: string };
+  readonly sandbox?: SandboxCatalogMetadata;
 }
 
 export class EnvironmentRegistry extends Context.Service<
@@ -234,6 +237,13 @@ export class EnvironmentRegistry extends Context.Service<
       void,
       EnvironmentNotRegisteredError | Persistence.ConnectionPersistenceError
     >;
+    readonly setSandboxMetadata: (
+      environmentId: EnvironmentId,
+      sandbox: SandboxCatalogMetadata | null,
+    ) => Effect.Effect<
+      void,
+      EnvironmentNotRegisteredError | Persistence.ConnectionPersistenceError
+    >;
     readonly setCompatibility: (
       environmentId: EnvironmentId,
       error: ConnectionBlockedError | null,
@@ -310,6 +320,9 @@ export const make = Effect.gen(function* () {
   const initialPinnedEnvironmentIds = new Set(yield* storage.listPinned);
   const initialLastConnectedRoutes = yield* storage.listLastConnectedRoutes;
   const initialActivity = yield* storage.listActivity;
+  const initialSandboxMetadata = yield* storage.listSandboxMetadata;
+  const isDormantSandboxEntry = (entry: ConnectionCatalogEntry) =>
+    entry.sandbox?.lifecycle === "asleep" || entry.sandbox?.lifecycle === "deleted";
   const loadRoute = Effect.fn("EnvironmentRegistry.loadRoute")(function* (
     target: ConnectionTarget,
   ) {
@@ -321,7 +334,11 @@ export const make = Effect.gen(function* () {
   });
   const loadEntry = Effect.fn("EnvironmentRegistry.loadCatalogEntry")(function* (
     targets: ReadonlyArray<ConnectionTarget>,
-    saved: { readonly enabled: boolean; readonly pinned: boolean },
+    saved: {
+      readonly enabled: boolean;
+      readonly pinned: boolean;
+      readonly sandbox?: SandboxCatalogMetadata;
+    },
   ) {
     const loaded = yield* Effect.forEach(targets, loadRoute, { concurrency: "unbounded" });
     const seen = new Set<string>();
@@ -339,6 +356,7 @@ export const make = Effect.gen(function* () {
         profile: first.profile,
         enabled: saved.enabled,
         ...(saved.pinned ? { pinned: true } : {}),
+        ...(saved.sandbox === undefined ? {} : { sandbox: saved.sandbox }),
       },
       routes,
     );
@@ -352,11 +370,14 @@ export const make = Effect.gen(function* () {
   const initialEntries = new Map(
     yield* Effect.forEach(
       persistedRoutesByEnvironment,
-      ([environmentId, targets]) =>
-        loadEntry(targets, {
+      ([environmentId, targets]) => {
+        const sandbox = initialSandboxMetadata.get(environmentId);
+        return loadEntry(targets, {
           enabled: !disabledEnvironmentIds.has(environmentId),
           pinned: initialPinnedEnvironmentIds.has(environmentId),
-        }).pipe(Effect.map((entry) => [environmentId, entry] as const)),
+          ...(sandbox === undefined ? {} : { sandbox }),
+        }).pipe(Effect.map((entry) => [environmentId, entry] as const));
+      },
       { concurrency: "unbounded" },
     ),
   );
@@ -542,7 +563,7 @@ export const make = Effect.gen(function* () {
     });
 
   const createServiceScope = Effect.fn("EnvironmentRegistry.createServiceScope")(
-    (entry: ConnectionCatalogEntry) =>
+    (entry: ConnectionCatalogEntry, scopeOptions?: { readonly initiallyDormant?: boolean }) =>
       Effect.uninterruptible(
         Effect.gen(function* () {
           const environmentId = entry.target.environmentId;
@@ -554,6 +575,7 @@ export const make = Effect.gen(function* () {
             // Seed the intent to avoid publishing a false switched-off state
             // before an enabled, compatible environment starts connecting.
             initiallyDesired: entry.enabled && entry.unsupportedReason === undefined,
+            initiallyDormant: scopeOptions?.initiallyDormant ?? isDormantSandboxEntry(entry),
             initialPreferredRouteId,
             learnRoutes: (input) => learnRoutes({ environmentId, ...input }),
             followLabel: (label) => followServerLabel(environmentId, label),
@@ -712,7 +734,10 @@ export const make = Effect.gen(function* () {
 
   const installEntryLocked = Effect.fn("EnvironmentRegistry.installEntryLocked")(function* (
     entry: ConnectionCatalogEntry,
-    options?: { readonly retainEquivalentRuntime?: boolean },
+    options?: {
+      readonly retainEquivalentRuntime?: boolean;
+      readonly initiallyDormant?: boolean;
+    },
   ) {
     const target = entry.target;
     const previous = (yield* SubscriptionRef.get(entries)).get(target.environmentId);
@@ -733,7 +758,12 @@ export const make = Effect.gen(function* () {
       next.set(target.environmentId, entry);
       return next;
     });
-    yield* createServiceScope(entry);
+    yield* createServiceScope(
+      entry,
+      options?.initiallyDormant === undefined
+        ? undefined
+        : { initiallyDormant: options.initiallyDormant },
+    );
   });
 
   const forgetRoutingTrust = (
@@ -874,11 +904,17 @@ export const make = Effect.gen(function* () {
           }
           entry = entryWithLabel(next.entry, reported);
         }
+        if (options?.sandbox !== undefined) {
+          entry = { ...entry, sandbox: options.sandbox };
+        }
         yield* registrations.register(
           registration,
           persistedRoutes(entry),
           options?.sshTunnelClaim,
         );
+        if (options?.sandbox !== undefined) {
+          yield* registrations.setSandboxMetadata(environmentId, options.sandbox);
+        }
         yield* Ref.update(persistedEnvironmentIds, (current) =>
           new Set(current).add(environmentId),
         );
@@ -887,7 +923,9 @@ export const make = Effect.gen(function* () {
           const addedAt = yield* Clock.currentTimeMillis;
           yield* saveActivity({ environmentId, addedAt });
         }
-        yield* installEntryLocked(entry);
+        yield* installEntryLocked(entry, {
+          initiallyDormant: options?.adopt !== undefined && isDormantSandboxEntry(entry),
+        });
         return true;
       }),
     );
@@ -1369,7 +1407,13 @@ export const make = Effect.gen(function* () {
     function* (listed, options) {
       if (options.adopt !== (yield* Ref.get(relayGeneration))) return;
       for (const [environmentId, entry] of yield* SubscriptionRef.get(entries)) {
-        if (listed.has(environmentId) || !hasRelayRoute(entry)) continue;
+        if (
+          listed.has(environmentId) ||
+          !hasRelayRoute(entry) ||
+          entry.sandbox?.lifecycle === "deleted"
+        ) {
+          continue;
+        }
         yield* withLeaseLock(environmentId, dropConnectRoutes(environmentId)).pipe(
           Effect.catch((error) =>
             Effect.logWarning("Could not drop a machine T3 Connect no longer lists.", {
@@ -1539,7 +1583,7 @@ export const make = Effect.gen(function* () {
         if (lease !== undefined) {
           yield* enabled ? lease.supervisor.connect : lease.supervisor.disconnect;
         } else if (enabled) {
-          yield* createServiceScope(next);
+          yield* createServiceScope(next, { initiallyDormant: false });
         }
         // The supervisor only owns the RPC session. A managed SSH backend and
         // its tunnel outlive it, so switching off tears those down as well.
@@ -1588,6 +1632,53 @@ export const make = Effect.gen(function* () {
           nextEntries.set(environmentId, next);
           return nextEntries;
         });
+      }).pipe(Effect.uninterruptible),
+    );
+  });
+
+  const setSandboxMetadata = Effect.fn("EnvironmentRegistry.setSandboxMetadata")(function* (
+    environmentId: EnvironmentId,
+    sandbox: SandboxCatalogMetadata | null,
+  ) {
+    yield* withLeaseLock(
+      environmentId,
+      Effect.gen(function* () {
+        const entry = yield* getEntry(environmentId);
+        const nextSandbox = sandbox ?? undefined;
+        if (sameSandboxCatalogMetadata(entry.sandbox, nextSandbox)) {
+          return;
+        }
+        if (!(yield* Ref.get(platformEnvironmentIds)).has(environmentId)) {
+          yield* registrations.setSandboxMetadata(environmentId, sandbox);
+        }
+        const { sandbox: _previousSandbox, ...rest } = entry;
+        const next: ConnectionCatalogEntry = sandbox === null ? rest : { ...rest, sandbox };
+        const lease = (yield* SubscriptionRef.get(serviceScopes)).get(environmentId);
+        if (lease !== undefined) {
+          yield* lease.supervisor.updateEntry?.(next) ?? Effect.void;
+          yield* SubscriptionRef.update(serviceScopes, (current) => {
+            const nextScopes = new Map(current);
+            nextScopes.set(environmentId, { ...lease, entry: next });
+            return nextScopes;
+          });
+        }
+        yield* SubscriptionRef.update(entries, (current) => {
+          const nextEntries = new Map(current);
+          nextEntries.set(environmentId, next);
+          return nextEntries;
+        });
+        const wasDormant = isDormantSandboxEntry(entry);
+        const nowDormant = isDormantSandboxEntry(next);
+        if (lease !== undefined && wasDormant !== nowDormant) {
+          if (nowDormant) {
+            const currentPhase = (yield* SubscriptionRef.get(lease.supervisor.state)).phase;
+            if (currentPhase !== "connected") {
+              yield* lease.supervisor.setStandby?.(true) ?? Effect.void;
+            }
+          } else if (next.enabled && next.unsupportedReason === undefined) {
+            yield* lease.supervisor.setStandby?.(false) ?? Effect.void;
+          }
+        }
       }).pipe(Effect.uninterruptible),
     );
   });
@@ -1690,33 +1781,40 @@ export const make = Effect.gen(function* () {
       [...(yield* SubscriptionRef.get(entries))].filter(([id]) => persisted.has(id)),
     );
     const cachedLocalThreadIds = new Set<EnvironmentId>();
-    if (options.isGone !== undefined) {
-      yield* Effect.forEach(
-        persistedEntries.keys(),
-        (environmentId) => {
-          if (
-            options.isGone?.(environmentId) !== true ||
-            options.hasLocalThreads?.(environmentId) === true
-          ) {
-            return Effect.void;
-          }
-          return cache.loadShell(environmentId).pipe(
-            Effect.tap((cached) =>
-              Effect.sync(() => {
-                if (
-                  Option.isSome(cached) &&
-                  (cached.value.threads.length > 0 || cached.value.archivedThreads.length > 0)
-                ) {
-                  cachedLocalThreadIds.add(environmentId);
-                }
-              }),
-            ),
-            Effect.ignore,
-          );
-        },
-        { concurrency: "unbounded", discard: true },
-      );
-    }
+    yield* Effect.forEach(
+      persistedEntries,
+      ([environmentId, entry]) => {
+        if (
+          keep.has(environmentId) ||
+          entry.target._tag === "PrimaryConnectionTarget" ||
+          entry.pinned === true ||
+          options.hasLocalThreads?.(environmentId) === true
+        ) {
+          return Effect.void;
+        }
+        const isSandbox =
+          entry.sandbox !== undefined ||
+          isSandboxCatalogEntry(entry) ||
+          options.sandboxIds?.has(environmentId) === true;
+        if (!isSandbox) {
+          return Effect.void;
+        }
+        return cache.loadShell(environmentId).pipe(
+          Effect.tap((cached) =>
+            Effect.sync(() => {
+              if (
+                Option.isSome(cached) &&
+                (cached.value.threads.length > 0 || cached.value.archivedThreads.length > 0)
+              ) {
+                cachedLocalThreadIds.add(environmentId);
+              }
+            }),
+          ),
+          Effect.ignore,
+        );
+      },
+      { concurrency: "unbounded", discard: true },
+    );
     const hasLocalThreads =
       options.hasLocalThreads === undefined && cachedLocalThreadIds.size === 0
         ? undefined
@@ -1732,6 +1830,7 @@ export const make = Effect.gen(function* () {
       connecting,
       ...(options.sandboxIds === undefined ? {} : { sandboxIds: options.sandboxIds }),
       ...(options.isGone === undefined ? {} : { isGone: options.isGone }),
+      ...(options.isAsleep === undefined ? {} : { isAsleep: options.isAsleep }),
       ...(hasLocalThreads === undefined ? {} : { hasLocalThreads }),
     });
     yield* Effect.forEach(
@@ -1746,26 +1845,33 @@ export const make = Effect.gen(function* () {
     }
     const currentEntries = yield* SubscriptionRef.get(entries);
     for (const environmentId of previousPaused) {
-      if (currentEntries.has(environmentId) && options.isGone?.(environmentId) === true) {
+      const entry = currentEntries.get(environmentId);
+      if (
+        entry !== undefined &&
+        (isDormantSandboxEntry(entry) ||
+          options.isGone?.(environmentId) === true ||
+          options.isAsleep?.(environmentId) === true)
+      ) {
         nextPaused.add(environmentId);
       }
     }
     yield* Ref.set(pausedDeletedSandboxIds, nextPaused);
-    // Park deleted sandboxes holding threads via standby rather than `unsupportedReason` so
+    // Park sleeping and archived deleted sandboxes via standby rather than `unsupportedReason` so
     // their cached threads remain readable, and never park an active connecting attempt as asleep.
-    if (options.isAsleep !== undefined || previousPaused.size > 0 || nextPaused.size > 0) {
-      const isAsleep = options.isAsleep;
-      for (const [environmentId, lease] of yield* SubscriptionRef.get(serviceScopes)) {
-        const pausedDeleted = nextPaused.has(environmentId);
-        const wasPausedDeleted = previousPaused.has(environmentId);
-        if (!pausedDeleted && !wasPausedDeleted && isAsleep === undefined) continue;
-        const standby =
-          pausedDeleted ||
-          (!keep.has(environmentId) &&
-            !connecting.has(environmentId) &&
-            isAsleep?.(environmentId) === true);
-        yield* lease.supervisor.setStandby?.(standby) ?? Effect.void;
-      }
+    const isAsleep = options.isAsleep;
+    for (const [environmentId, lease] of yield* SubscriptionRef.get(serviceScopes)) {
+      const entry = currentEntries.get(environmentId);
+      const pausedDeleted = nextPaused.has(environmentId);
+      const wasPausedDeleted = previousPaused.has(environmentId);
+      const dormantEntry = entry !== undefined && isDormantSandboxEntry(entry);
+      if (!pausedDeleted && !wasPausedDeleted && !dormantEntry && isAsleep === undefined) continue;
+      const standby =
+        pausedDeleted ||
+        (dormantEntry && !keep.has(environmentId) && !connecting.has(environmentId)) ||
+        (!keep.has(environmentId) &&
+          !connecting.has(environmentId) &&
+          isAsleep?.(environmentId) === true);
+      yield* lease.supervisor.setStandby?.(standby) ?? Effect.void;
     }
     const removed = yield* Effect.forEach(stale.remove, (environmentId) =>
       withLeaseLock(
@@ -1822,6 +1928,7 @@ export const make = Effect.gen(function* () {
     retryNow,
     setEnabled,
     setPinned,
+    setSandboxMetadata,
     setCompatibility,
     pruneStaleSandboxConnections,
     state,

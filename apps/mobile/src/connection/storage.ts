@@ -6,12 +6,14 @@ import {
   registerConnectionInCatalog,
   forgetRemovedConnectionsInCatalog,
   removeConnectionFromCatalog,
+  sandboxBindingsFromCatalog,
   setConnectionEnabledInCatalog,
   setConnectionPinnedInCatalog,
   setConnectionActivityInCatalog,
   setHeaderAddressInCatalog,
   setLastConnectedRouteInCatalog,
   setRoutesInCatalog,
+  setSandboxMetadataInCatalog,
   removeCatalogValue,
   replaceCatalogValue,
   Persistence,
@@ -91,6 +93,10 @@ export const layer = Layer.effectContext(
         Effect.map(connectionActivityFromCatalog),
         Effect.mapError((error) => targetPersistenceError("list-targets", error)),
       ),
+      listSandboxMetadata: catalog.read.pipe(
+        Effect.map(sandboxBindingsFromCatalog),
+        Effect.mapError((error) => targetPersistenceError("list-targets", error)),
+      ),
     });
     const registrationStore = Persistence.ConnectionRegistrationStore.of({
       register: Effect.fn("Persistence.ConnectionRegistrationStore.register")(
@@ -145,6 +151,14 @@ export const layer = Layer.effectContext(
         catalog
           .update((document) => setConnectionActivityInCatalog(document, activity))
           .pipe(Effect.mapError((error) => targetPersistenceError("set-connection-routes", error))),
+      ),
+      setSandboxMetadata: Effect.fn("Persistence.ConnectionRegistrationStore.setSandboxMetadata")(
+        (environmentId, sandbox) =>
+          catalog
+            .update((document) => setSandboxMetadataInCatalog(document, environmentId, sandbox))
+            .pipe(
+              Effect.mapError((error) => targetPersistenceError("set-connection-routes", error)),
+            ),
       ),
     });
     const profileStore = ProfileStore.make({

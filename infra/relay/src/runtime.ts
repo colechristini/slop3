@@ -228,7 +228,9 @@ export const runRelayCronAccountDeletions = AccountDeletion.AccountDeletion.pipe
 export const runRelayCronStaleSandboxLinks = StaleSandboxLinks.StaleSandboxLinks.pipe(
   Effect.flatMap((sweeper) => sweeper.sweep.pipe(Effect.timeout("2 minutes"))),
   Effect.tap((result) =>
-    result.stale > 0 ? Effect.logInfo("Finished unused sandbox link sweep", result) : Effect.void,
+    result.staleTunnels > 0 || result.stale > 0
+      ? Effect.logInfo("Finished unused sandbox link sweep", result)
+      : Effect.void,
   ),
   Effect.catchCause((cause) =>
     Cause.hasInterrupts(cause)

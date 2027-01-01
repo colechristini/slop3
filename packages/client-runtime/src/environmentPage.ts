@@ -50,9 +50,12 @@ export function activeConnectionRoute(
 }
 
 interface EnvironmentStatusInput {
-  readonly entry: Pick<ConnectionCatalogEntry, "enabled">;
+  readonly entry: Pick<ConnectionCatalogEntry, "enabled"> & {
+    readonly sandbox?: ConnectionCatalogEntry["sandbox"];
+  };
   readonly connection: Pick<EnvironmentPresentation["connection"], "phase" | "error"> & {
     readonly awaitingApproval?: boolean | undefined;
+    readonly dormant?: boolean | undefined;
   };
 }
 
@@ -64,6 +67,15 @@ export function environmentListLine(
   route: ConnectionRoute | null,
   resolve: M = mSource,
 ): EnvironmentStatusLine {
+  if (entry.enabled && connection.dormant === true) {
+    return {
+      text:
+        entry.sandbox?.lifecycle === "deleted"
+          ? resolve(msg("Archived"))
+          : resolve(msg("Sleeping")),
+      tone: "muted",
+    };
+  }
   if (entry.enabled && connection.phase === "connected" && route !== null) {
     return {
       text: isThisDevice(route)
@@ -401,15 +413,4 @@ export function environmentUpdateView(
     note,
     offer,
   };
-}
-
-/** Pinned environments first, then the others, each in the saved order. */
-export function groupEnvironments<Item>(
-  items: Iterable<Item>,
-  isPinned: (item: Item) => boolean,
-): { readonly pinned: ReadonlyArray<Item>; readonly others: ReadonlyArray<Item> } {
-  const pinned: Item[] = [];
-  const others: Item[] = [];
-  for (const item of items) (isPinned(item) ? pinned : others).push(item);
-  return { pinned, others };
 }

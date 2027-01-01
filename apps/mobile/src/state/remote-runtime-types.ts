@@ -1,5 +1,6 @@
 import { type EnvironmentConnectionPhase } from "@t3tools/client-runtime/connection";
 import type { MarkedText } from "@t3tools/client-runtime/errors";
+import type { SandboxFleetStatus } from "@t3tools/client-runtime/state/sandbox-logic";
 import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { ServerConfig } from "@t3tools/contracts/server";
 
@@ -24,6 +25,8 @@ export interface ConnectedEnvironmentSummary {
   readonly connectionError: string | null;
   readonly i18nConnectionError?: MarkedText;
   readonly connectionErrorTraceId: string | null;
+  readonly sandboxStatus?: SandboxFleetStatus | null;
+  readonly sandboxLifecycle?: "awake" | "asleep" | "deleted" | null;
 }
 
 export interface SelectedThreadRef {

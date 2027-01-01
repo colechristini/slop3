@@ -24,7 +24,8 @@ import { Button } from "../../components/ui/Button";
 import { environmentCatalog } from "../../connection/catalog";
 import { cn } from "../../lib/cn";
 import { copyTextWithHaptic } from "../../lib/copyTextWithHaptic";
-import { mobilePreferencesAtom, sandboxNameScriptAtom } from "../../state/preferences";
+import { useSandboxEnvironmentIds } from "../../state/sandbox";
+import { sandboxNameScriptAtom } from "../../state/preferences";
 
 const HOP_MARK = { ok: "✓", failed: "✕", unchecked: "–" } as const;
 
@@ -38,7 +39,7 @@ export function useConnectionDiagnosis(
     useAtomValue(environmentCatalog.stateAtom(environmentId)),
     () => AVAILABLE_CONNECTION_STATE,
   );
-  const preferences = useAtomValue(mobilePreferencesAtom);
+  const sandboxEnvironmentIds = useSandboxEnvironmentIds();
   const sandboxNameScript = useAtomValue(sandboxNameScriptAtom);
   if (presentation === null || !presentation.entry.enabled) return { diagnosis: null, state };
   const phase = presentation.connection.phase;
@@ -46,10 +47,7 @@ export function useConnectionDiagnosis(
   const relayOnly =
     connectionRoutes(presentation.entry).length === 1 && hasRelayRoute(presentation.entry);
   const isSandbox =
-    isSandboxCatalogEntry(presentation.entry) ||
-    Boolean(
-      AsyncResult.isSuccess(preferences) && preferences.value.sandboxEnvironments?.[environmentId],
-    );
+    isSandboxCatalogEntry(presentation.entry) || sandboxEnvironmentIds.has(environmentId);
   const diagnosis = presentConnectionDiagnosis(
     {
       hostLabel: catalogEntryDisplayLabel(presentation.entry, sandboxNameScript),

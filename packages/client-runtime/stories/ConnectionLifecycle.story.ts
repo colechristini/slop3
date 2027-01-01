@@ -12,6 +12,12 @@ import { setBackgroundUse } from "../src/connection/backgroundUse.ts";
 import { HeaderAddressStore } from "../src/connection/headerAddressStore.ts";
 import * as ClientCapabilities from "../src/platform/capabilities.ts";
 import { FakeWebSocket } from "../testkit/FakeHost.ts";
+import {
+  BearerConnectionCredential,
+  BearerConnectionProfile,
+  BearerConnectionRegistration,
+} from "../src/connection/catalog.ts";
+import { BearerConnectionTarget, RelayConnectionTarget } from "../src/connection/model.ts";
 import * as Story from "../testkit/story/Story.ts";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -2482,6 +2488,215 @@ describe("Spec: Connection Lifecycle, Routing, Wakeups, and Registry", () => {
         Story.Relay.setStatus(prunedSbx, { status: "online", checkedAt: "2026-06-06T00:10:00Z" }),
         Story.Relay.refreshDiscovery(),
         Story.Client.awaitConnected(prunedSbx, { minGeneration: 1 }),
+      );
+    },
+  );
+
+  it.effect(
+    "boots asleep sandbox metadata dormant with zero connect attempts, survives pruning, and wakes on online discovery",
+    () => {
+      const asleepSbx = Story.Host.define("env-sbx-dormant-boot", {
+        label: "quiet-falcon",
+        httpBaseUrl: "https://sbx-dormant-boot.example.test",
+        dpopEnabled: true,
+      });
+
+      return Story.make({
+        name: "dormant-sandbox-boot-and-wake",
+        initialCloudAccount: { accountId: "account-1" },
+        hosts: [asleepSbx],
+      })(
+        Story.Relay.linkHost(asleepSbx, { status: "offline", checkedAt: "2026-06-06T00:00:00Z" }),
+        Story.do("seed catalog entry with asleep sandbox metadata and aged activity", (state) => {
+          state.storage.targetsByEnv.set(asleepSbx.environmentId, [
+            new RelayConnectionTarget({
+              environmentId: asleepSbx.environmentId,
+              label: "quiet-falcon",
+            }),
+          ]);
+          state.storage.sandboxMetadata.set(asleepSbx.environmentId, {
+            sandboxName: "quiet-falcon",
+            profile: "dev",
+            lifecycle: "asleep",
+          });
+          state.storage.connectionActivity.set(asleepSbx.environmentId, {
+            environmentId: asleepSbx.environmentId,
+            addedAt: Date.parse("2026-06-06T00:00:00Z") - 45 * DAY_MS,
+          });
+          state.storage.shellCache.set(asleepSbx.environmentId, {
+            snapshotSequence: 1,
+            projects: [],
+            threads: [{ id: "cached-dormant-thread" } as never],
+            archivedThreads: [],
+            pendingTurnStarts: [],
+            updatedAt: "2026-06-06T00:00:00Z",
+          } as never);
+        }),
+        Story.Client.restart(),
+        Story.advance("10 seconds"),
+        Story.Host.configure(asleepSbx, "zero socket attempts while dormant", (host) => {
+          expect(host.sockets.length).toBe(0);
+        }),
+        Story.do("stays dormant and survives pruning", (state) =>
+          Effect.gen(function* () {
+            const connState = yield* state.registry().state(asleepSbx.environmentId);
+            expect(connState.phase).toBe("backoff");
+            expect(connState.dormant).toBe(true);
+            expect(connState.attempt).toBe(0);
+
+            const removedIds = yield* state.registry().pruneStaleSandboxConnections({
+              retentionDays: 1,
+              hasLocalThreads: () => false,
+            });
+            expect(removedIds).toEqual([]);
+            expect(state.storage.targetsByEnv.has(asleepSbx.environmentId)).toBe(true);
+            expect(state.storage.shellCache.has(asleepSbx.environmentId)).toBe(true);
+          }),
+        ),
+        // Discovery reports online -> metadata flips to awake and supervisor connects immediately.
+        Story.Relay.setStatus(asleepSbx, { status: "online", checkedAt: "2026-06-06T00:10:00Z" }),
+        Story.Relay.refreshDiscovery(),
+        Story.Client.awaitConnected(asleepSbx, { minGeneration: 1 }),
+        Story.do("metadata transitioned to awake", (state) => {
+          expect(state.storage.sandboxMetadata.get(asleepSbx.environmentId)?.lifecycle).toBe(
+            "awake",
+          );
+        }),
+      );
+    },
+  );
+
+  it.effect(
+    "connects immediately on explicit register and setEnabled(true) even when cached metadata is asleep",
+    () => {
+      const boxA = Story.Host.define("env-sbx-explicit-reg", {
+        label: "sbx-explicit-reg",
+        httpBaseUrl: "https://sbx-explicit-reg.example.test",
+      });
+      const boxB = Story.Host.define("env-sbx-reenable", {
+        label: "sbx-reenable",
+        httpBaseUrl: "https://sbx-reenable.example.test",
+      });
+
+      return Story.make({
+        name: "explicit-register-and-reenable-dormant",
+        hosts: [boxA, boxB],
+      })(
+        Story.do("explicitly register boxA with asleep cached metadata", (state) =>
+          state.registry().register(
+            new BearerConnectionRegistration({
+              target: new BearerConnectionTarget({
+                environmentId: boxA.environmentId,
+                label: "sbx-explicit-reg",
+                connectionId: "conn-explicit-reg",
+              }),
+              profile: new BearerConnectionProfile({
+                connectionId: "conn-explicit-reg",
+                environmentId: boxA.environmentId,
+                label: "sbx-explicit-reg",
+                httpBaseUrl: "https://sbx-explicit-reg.example.test",
+                wsBaseUrl: "wss://sbx-explicit-reg.example.test",
+              }),
+              credential: new BearerConnectionCredential({
+                token: "tok-explicit-reg",
+              }),
+            }),
+            {
+              sandbox: { sandboxName: "explicit-reg", profile: "dev", lifecycle: "asleep" },
+            },
+          ),
+        ),
+        Story.Client.awaitConnected(boxA, { minGeneration: 1 }),
+        Story.do("seed disabled asleep entry for boxB and restart", (state) => {
+          state.storage.targetsByEnv.set(boxB.environmentId, [
+            new RelayConnectionTarget({
+              environmentId: boxB.environmentId,
+              label: "sbx-reenable",
+            }),
+          ]);
+          state.storage.sandboxMetadata.set(boxB.environmentId, {
+            sandboxName: "reenable",
+            profile: "dev",
+            lifecycle: "asleep",
+          });
+        }),
+        Story.Client.restart(),
+        Story.Client.registerBearer(boxB),
+        Story.Client.awaitConnected(boxB, { minGeneration: 1 }),
+        Story.Client.setEnabled(boxB, false),
+        Story.Client.awaitPhase(boxB, "available"),
+        Story.do("seed disabled asleep entry without active scope and re-enable", (state) =>
+          state.registry().setSandboxMetadata(boxB.environmentId, {
+            sandboxName: "reenable",
+            profile: "dev",
+            lifecycle: "asleep",
+          }),
+        ),
+        Story.Client.setEnabled(boxB, true),
+        Story.Client.awaitConnected(boxB, { minGeneration: 2 }),
+      );
+    },
+  );
+
+  it.effect(
+    "ignores label heuristics for linkKind manual and adopts tunnelReleased sandboxes directly into dormant mode",
+    () => {
+      const manualBox = Story.Host.define("env-manual-sbx-name", {
+        label: "sbx-laptop",
+        httpBaseUrl: "https://manual-sbx-laptop.example.test",
+        dpopEnabled: true,
+      });
+      const sleepingRelaySbx = Story.Host.define("env-fresh-dormant-sbx", {
+        label: "remote-nap",
+        httpBaseUrl: "https://fresh-dormant-sbx.example.test",
+        dpopEnabled: true,
+      });
+
+      return Story.make({
+        name: "relay-manual-linkkind-and-fresh-dormant-adopt",
+        initialCloudAccount: { accountId: "account-1" },
+        hosts: [manualBox, sleepingRelaySbx],
+      })(
+        Story.Relay.linkHost(manualBox, {
+          status: "online",
+          checkedAt: "2026-06-06T00:00:00Z",
+          linkKind: "manual",
+        }),
+        Story.Relay.linkHost(sleepingRelaySbx, {
+          status: "offline",
+          checkedAt: "2026-06-06T00:00:00Z",
+          linkKind: "sandbox",
+          tunnelReleased: true,
+          sandbox: {
+            sandboxName: "remote-nap",
+            profile: "dev",
+          },
+        }),
+        Story.advance("10 seconds"),
+        Story.Relay.refreshDiscovery(),
+        Story.Client.awaitConnected(manualBox, { minGeneration: 1 }),
+        Story.advance("5 seconds"),
+        Story.Host.configure(sleepingRelaySbx, "zero socket attempts for dormant adopt", (host) => {
+          expect(host.sockets.length).toBe(0);
+        }),
+        Story.do(
+          "manual link has no sandbox metadata and released sandbox booted dormant",
+          (state) =>
+            Effect.gen(function* () {
+              const entries = yield* SubscriptionRef.get(state.registry().entries);
+              expect(entries.get(manualBox.environmentId)?.sandbox).toBeUndefined();
+              const adopted = entries.get(sleepingRelaySbx.environmentId);
+              expect(adopted?.sandbox).toEqual({
+                sandboxName: "remote-nap",
+                profile: "dev",
+                lifecycle: "asleep",
+              });
+              const connState = yield* state.registry().state(sleepingRelaySbx.environmentId);
+              expect(connState.phase).toBe("backoff");
+              expect(connState.dormant).toBe(true);
+              expect(connState.attempt).toBe(0);
+            }),
+        ),
       );
     },
   );

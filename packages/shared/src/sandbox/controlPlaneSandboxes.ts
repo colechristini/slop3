@@ -259,7 +259,8 @@ export async function ensure(
     throw failure(controlPlaneError(result, `sbx up exited with code ${result.exit}.`));
   }
   const made = parseUpResult(result.stdout);
-  if (!made.s3EnvironmentId) {
+  const envId = made.s3EnvironmentId;
+  if (!envId) {
     throw failure(
       `"${sandboxName}" is up, but it is not linked to your S3 Connect account: the profile needs [s3], and the control plane an S3 account for you.`,
     );
@@ -279,7 +280,7 @@ export async function ensure(
   const repoDir = inferRepoDirname(knownRepo);
   const connection: SandboxConnectionInfo = {
     kind: "relay",
-    environmentId: made.s3EnvironmentId,
+    environmentId: envId,
     sandboxWorkdir: made.workdir ?? (repoDir ? `/work/${repoDir}` : "/work"),
   };
   emit({

@@ -312,7 +312,7 @@ describe("SettingsServerControlsRouteScreen", () => {
     expect(newProjectsDirectoryState.rendered).toBe(false);
   });
 
-  it("renders new project folder settings when supported", () => {
+  it("renders new project folder settings when supported", async () => {
     newProjectsDirectoryState.rendered = false;
     newProjectsDirectoryState.props = null;
     mocks.targets = [environment("local", "Local")];
@@ -323,7 +323,7 @@ describe("SettingsServerControlsRouteScreen", () => {
     const renderedProps = getRenderedNewProjectsDirectoryProps();
     expect(renderedProps?.disabled).toBe(false);
     mocks.updateSettings.mockClear();
-    act(() => {
+    await act(async () => {
       renderedProps?.onChange({ newProjectsDirectory: "~/repos" });
     });
     expect(mocks.updateSettings).toHaveBeenCalledWith({

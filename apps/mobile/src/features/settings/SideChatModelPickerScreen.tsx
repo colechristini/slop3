@@ -1,48 +1,25 @@
 import { useNavigation } from "@react-navigation/native";
-import { AuthSettingsWriteScope } from "@t3tools/contracts/auth";
+import { scopedSettingsAreMixed } from "@t3tools/client-runtime/scoped-settings";
 import { type ModelSelection } from "@t3tools/contracts/modelSelection";
 import { createModelSelection } from "@t3tools/shared/model";
-import * as Equal from "effect/Equal";
-import { T, useGT, useMessages } from "gt-react-native";
+import { T, useGT } from "gt-react-native";
 import { useMemo } from "react";
 
 import { AppText as Text } from "../../components/ui/AppText";
-import * as Dialog from "../../components/ui/Dialog";
 import { buildModelOptions, groupByProvider } from "../../lib/modelOptions";
 import { useEnvironmentServerConfig } from "../../state/entities";
-import { readEnvironmentScope } from "../../state/session";
 import { ThreadSettingsPickerScreen } from "../threads/ThreadSettingsSheet";
 import { SettingsScreen } from "./components/SettingsScreen";
-import { useSettingsEnvironmentFilter } from "./settings-environment-filter";
-import {
-  managedSettingReason,
-  planMobileScopedSettingsPatch,
-  resolveMobileSettingsTargets,
-} from "./settings-scoped-server";
-import { useSettingsWriter } from "./useSettingsWriter";
+import { useScopedSettingsTargets } from "./useScopedSettingsTargets";
 
 export function SideChatModelPickerRouteScreen() {
   const gt = useGT();
-  const m = useMessages();
   const navigation = useNavigation();
-  const { selectedTargets, projectGroups, selectedProjectKey } = useSettingsEnvironmentFilter();
-  const selectedProject = projectGroups.find((group) => group.key === selectedProjectKey);
-  const projectSelected = selectedProjectKey !== null;
-  const targets = resolveMobileSettingsTargets(
-    selectedTargets,
-    projectSelected ? (selectedProject?.members.map((member) => member.project) ?? []) : null,
-  );
+  const { availability, projectSelected, write } = useScopedSettingsTargets();
+  const { targets } = availability(["sideChatModelSelection"]);
   const reference = targets[0] ?? null;
   const config = useEnvironmentServerConfig(reference?.environment.environmentId ?? null);
-  const isMixed =
-    reference === null ||
-    targets.some(
-      (entry) =>
-        !Equal.equals(
-          entry.settings.sideChatModelSelection,
-          reference.settings.sideChatModelSelection,
-        ),
-    );
+  const isMixed = scopedSettingsAreMixed(targets, ["sideChatModelSelection"]);
   const selectedModel = isMixed ? null : (reference?.settings.sideChatModelSelection ?? null);
   const projectId = reference?.projectId ?? null;
   const models = useMemo(
@@ -50,7 +27,6 @@ export function SideChatModelPickerRouteScreen() {
     [config, selectedModel, projectId],
   );
   const providerGroups = useMemo(() => groupByProvider(models), [models]);
-  const writeSettings = useSettingsWriter();
 
   if (reference === null) {
     return (
@@ -67,25 +43,7 @@ export function SideChatModelPickerRouteScreen() {
   }
 
   const saveModelSelection = (next: ModelSelection) => {
-    const managedReason = managedSettingReason(targets, ["sideChatModelSelection"], m);
-    if (managedReason !== undefined) {
-      Dialog.alert(gt`Setting locked`, managedReason);
-      return;
-    }
-    if (
-      !targets.every((target) =>
-        readEnvironmentScope(target.environment.environmentId, AuthSettingsWriteScope),
-      )
-    ) {
-      Dialog.alert(
-        gt`Could not save settings`,
-        gt`This connection lacks permission to change settings.`,
-      );
-      return;
-    }
-    void writeSettings(targets, (latest) =>
-      planMobileScopedSettingsPatch(latest, projectSelected, { sideChatModelSelection: next }),
-    );
+    void write({ sideChatModelSelection: next }, targets);
   };
 
   return (

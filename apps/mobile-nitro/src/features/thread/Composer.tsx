@@ -16,15 +16,12 @@ import {
   resolveProviderSkillsForCwd,
   skillReloadRefresh,
 } from "@t3tools/client-runtime/providerSkills";
+import { scopedThreadKey } from "@t3tools/client-runtime/environment";
 import {
   readDraftSelection,
   saveDraftSelection,
 } from "@t3tools/client-runtime/composer-editor/selection";
-import {
-  atomCommandFailureMessage,
-  executeAtomQuery,
-  runAtomCommand,
-} from "@t3tools/client-runtime/state/runtime";
+import { executeAtomQuery, runAtomCommand } from "@t3tools/client-runtime/state/runtime";
 import {
   type ActiveTurnComposerAction,
   composerRunsDraftLocally,
@@ -35,7 +32,6 @@ import {
   type ThreadPendingApproval,
   type ThreadPendingUserInput,
 } from "@t3tools/client-runtime/state/thread-requests";
-import { isBackgroundWorkRefusal } from "@t3tools/client-runtime/state/thread-execution";
 import { parseCodexFeedbackCommand } from "@t3tools/client-runtime/state/threads";
 import {
   pastedTextDisposition,
@@ -54,7 +50,7 @@ import type {
   OrchestrationMessageContext,
 } from "@t3tools/contracts/composerContext";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
-import type { RunId } from "@t3tools/contracts/baseSchemas";
+import { CommandId, MessageId, type RunId } from "@t3tools/contracts/baseSchemas";
 import type { OrchestrationV2PromptSuggestion } from "@t3tools/contracts/orchestrationV2";
 import {
   collectAssistantCitations,
@@ -87,10 +83,8 @@ import {
 import { voiceMessageDuration } from "@t3tools/shared/speech";
 import { isUsageLimitsCommand } from "@t3tools/shared/usageLimits";
 import { resolveSideChatModelSelection } from "@t3tools/shared/projectSettings";
-import { displaySandboxName } from "@t3tools/shared/sandbox/sandboxNames";
 import { trimMessageText } from "@t3tools/shared/model";
 import { msg } from "gt-i18n";
-import * as Cause from "effect/Cause";
 import * as Atom from "effect/reactivity/Atom";
 import {
   memo,
@@ -140,6 +134,7 @@ import { discardAttachmentFiles } from "../../state/attachmentCache.ts";
 import {
   clearComposerDraft,
   composerDraftContext,
+  composerReturnsAtom,
   flushComposerDrafts,
   freshSessionAtom,
   keepUnsentMessage,
@@ -156,22 +151,13 @@ import {
 import { environmentPresentations } from "../../state/environments.ts";
 import { projectEnvironment } from "../../state/projects.ts";
 import { appAtomRegistry } from "../../state/registry.ts";
-import { preferencesAtom, readPreferences, savePreferences } from "../../state/preferences.ts";
-import {
-  isSandboxEnvironmentReady,
-  sandboxWakingLabelAtom,
-  wakeSandboxForSend,
-} from "../../state/sandbox.ts";
+import { preferencesAtom, savePreferences } from "../../state/preferences.ts";
+import { sandboxWakingLabelAtom } from "../../state/sandbox.ts";
 import { getNativeVoice } from "../../state/voice.ts";
-import {
-  readEnvironmentScope,
-  serverEnvironment,
-  useEnvironmentScope,
-} from "../../state/server.ts";
+import { serverEnvironment, useEnvironmentScope } from "../../state/server.ts";
 import { declineForSend } from "../../state/threadRequests.ts";
 import {
-  armLiveActivityForThread,
-  clearQueuedEditExitNotice,
+  clearComposerNotice,
   composerDraftKey,
   endQueuedRunEdit,
   isCurrentQueuedRunEdit,
@@ -180,16 +166,13 @@ import {
   removeQueuedRunEditAttachment,
   saveQueuedRunEdit,
   type ThreadRunControls,
-  useQueuedEditExitNotice,
+  useComposerNotice,
   useQueuedRunEdit,
   useQueuedRunEditSaving,
 } from "../../state/threadRun.ts";
 import { pendingReviewCommentsAtom, takeReviewComments } from "../../state/reviewComments.ts";
-import {
-  composerSettingsAtom,
-  environmentThreadDetails,
-  sendMessage,
-} from "../../state/threads.ts";
+import { enqueueReply, threadPendingRepliesAtom } from "../../state/threadOutbox.ts";
+import { environmentThreadDetails, resolveThreadSend } from "../../state/threads.ts";
 import {
   ComposerEditor,
   type ComposerEditorHandle,
@@ -244,6 +227,7 @@ import {
 } from "./sendPresentation.ts";
 import { resolveComposerSendPresentation } from "./sendPresentation.ts";
 import { m as mNow, useFormattingLocale, useMessages } from "../../i18n/messages.ts";
+import { randomUUID } from "../../platform/native.ts";
 import { useThreadContentInsets } from "./embedWidth.ts";
 import { PendingUserInputCard, StopOverlay } from "./RequestCards.tsx";
 import { useBarLineBeside } from "../../ui/bottomInsets.ts";
@@ -747,8 +731,6 @@ export const Composer = memo(function Composer(props: {
     readonly approvals: ReadonlyArray<ThreadPendingApproval>;
     readonly onStop: () => void;
     readonly onResume: () => Promise<void>;
-    /** Background work refused a send, whose error says to press Stop. */
-    readonly onBackgroundWorkRefusal: () => void;
     /** The provider's predicted next prompt; a space typed into the empty composer inserts it. */
     readonly promptSuggestion: OrchestrationV2PromptSuggestion | null;
   };
@@ -814,7 +796,6 @@ export const Composer = memo(function Composer(props: {
   const [usageOpenedAt, setUsageOpenedAt] = useState<number | null>(null);
   const [resuming, setResuming] = useState(false);
   const [uploading, setUploading] = useState(false);
-  const [pendingWakePreview, setPendingWakePreview] = useState<string | null>(null);
   const mountedRef = useRef(true);
   useEffect(() => {
     mountedRef.current = true;
@@ -837,7 +818,7 @@ export const Composer = memo(function Composer(props: {
     inlineWidth: 0,
   });
   const savingEdit = useQueuedRunEditSaving(props.threadRef);
-  const editExitNotice = useQueuedEditExitNotice(props.run ? props.threadRef : null);
+  const notice = useComposerNotice(props.run ? props.threadRef : null);
   // Resolved once and shared, so the command menu and its hooks don't each subscribe again.
   const picks = useThreadPicks(props.threadRef);
   const showModelPicker = () => openModelPicker(props.threadRef, props.allowMultipleModels);
@@ -1018,9 +999,21 @@ export const Composer = memo(function Composer(props: {
     shownDraftKey.current = draftKey;
     latestReplaceDraft.current(readComposerDraft(draftKey).text);
   }, [draftKey]);
+  // A message the outbox gave back went into the saved draft; an edit's own draft is left alone.
+  const returns = useAtomValue(composerReturnsAtom(draftKey));
+  const shownReturns = useRef(returns);
+  useLayoutEffect(() => {
+    if (shownReturns.current === returns) return;
+    shownReturns.current = returns;
+    latestReplaceDraft.current(readComposerDraft(draftKey).text);
+  }, [returns, draftKey]);
   const environmentId = props.threadRef.environmentId;
   const wakingSandboxLabel = useAtomValue(sandboxWakingLabelAtom(environmentId));
   const waking = wakingSandboxLabel !== null;
+  const unsentCount = useAtomValue(
+    threadPendingRepliesAtom(scopedThreadKey(props.threadRef)),
+    (replies) => (props.run === undefined ? 0 : replies.length),
+  );
   const freshSession = useAtomValue(freshSessionAtom(composerKey));
   const sentOverSuggestionRunId = useAtomValue(sentOverSuggestionAtom(composerKey));
   const connected = useAtomValue(
@@ -1365,7 +1358,8 @@ export const Composer = memo(function Composer(props: {
       running: controls?.busy === true && !draftRunsLocally,
       canSteer: controls?.canSteer === true,
       followUpBehavior: redirectsApproval ? "steer" : followUpBehavior,
-      deliveryDeferred: !draftRunsLocally && (!connected || (controls?.queuedCount ?? 0) > 0),
+      deliveryDeferred:
+        !draftRunsLocally && (!connected || (controls?.queuedCount ?? 0) > 0 || unsentCount > 0),
     },
     m,
   );
@@ -1384,10 +1378,11 @@ export const Composer = memo(function Composer(props: {
       !(freshSession && local.offersFreshSession),
     selection: picks.selection,
     config: picks.config,
-    idle: controls?.busy !== true && (controls?.queuedCount ?? 0) === 0,
+    idle: controls?.busy !== true && (controls?.queuedCount ?? 0) === 0 && unsentCount === 0,
   });
 
-  // Attachments upload with their progress in the strip, then leave the draft with the text.
+  // A side chat's attachments upload first, with their progress in the strip. The outbox uploads
+  // the rest.
   const performSend = async (
     followUp: ActiveTurnComposerAction | undefined,
     sending: typeof attachments,
@@ -1397,7 +1392,7 @@ export const Composer = memo(function Composer(props: {
     sendingReviewCommentIds: NonNullable<Parameters<typeof takeReviewComments>[2]>,
   ) => {
     setError(null);
-    clearQueuedEditExitNotice(props.threadRef);
+    clearComposerNotice(props.threadRef);
     const approvals = props.run?.approvals ?? [];
     // A redirect's text answers its approval, so a command there is that text.
     const threadCommand =
@@ -1491,13 +1486,13 @@ export const Composer = memo(function Composer(props: {
       if (failure !== null) setError(failure);
       return;
     }
+    // A thread still being created here takes no second message until the server has it.
+    if (props.onSend === undefined && resolveThreadSend(props.threadRef) === null) {
+      setError(m(msg("This thread is still loading.")));
+      return;
+    }
     let references: ReadonlyArray<ChatAttachment> = [];
-    const wakeBeforeSend =
-      props.onSend === undefined &&
-      queuedEdit === null &&
-      !sideChat &&
-      !isSandboxEnvironmentReady(environmentId);
-    if (sending.length > 0 && props.onSend === undefined && !wakeBeforeSend) {
+    if (sending.length > 0 && sideChat) {
       setUploading(true);
       const uploaded = await uploadAttachmentsForSend(environmentId, sending);
       if (mountedRef.current) setUploading(false);
@@ -1508,7 +1503,7 @@ export const Composer = memo(function Composer(props: {
       references = uploaded.references;
     }
     const releaseAttachments = takeDraftAttachments(draftKey, environmentId, sending);
-    // Only a message can wait. The outbox keeps a new chat, and a side chat fails at once.
+    // The draft keeps the message until the outbox has it. A side chat fails at once.
     let messageSent =
       props.onSend || sideChat ? () => {} : keepUnsentMessage(draftKey, text, records);
     const release = () => {
@@ -1578,53 +1573,6 @@ export const Composer = memo(function Composer(props: {
     // A composer reopened during the upload, or text shared to this thread, may have saved a newer draft.
     if (readComposerDraft(draftKey).text === typed) clearDraft();
     editor.current?.blur();
-    let liveSelection = picks.selection;
-    if (wakeBeforeSend) {
-      setPendingWakePreview(text || sending[0]?.name || null);
-      const wake = await wakeSandboxForSend(environmentId);
-      if (mountedRef.current) setPendingWakePreview(null);
-      if (wake.status === "failed") {
-        settle(wake.message);
-        if (!mountedRef.current) {
-          const sandbox = displaySandboxName(wake.sandboxName, readPreferences().sandboxNameScript);
-          void showAlert(m(msg`Could not wake ${{ sandbox }}`), wake.message);
-        }
-        return;
-      }
-      if (wake.status === "woken" || wake.status === "already-awake") {
-        if (!readEnvironmentScope(environmentId, AuthOrchestrationOperateScope)) {
-          const message = m(msg("This connection cannot change threads."));
-          settle(message);
-          if (!mountedRef.current)
-            void showAlert(m(msg("The message could not be sent.")), message);
-          return;
-        }
-        const liveConfig = appAtomRegistry.get(serverEnvironment.configValueAtom(environmentId));
-        liveSelection =
-          appAtomRegistry.get(composerSettingsAtom(props.threadRef)).modelSelection ??
-          picks.selection;
-        if (isModelSelectionUnavailable(liveConfig, liveSelection, picks.projectId)) {
-          const message = m(msg("Model unavailable. Open model settings."));
-          settle(message);
-          if (!mountedRef.current)
-            void showAlert(m(msg("The message could not be sent.")), message);
-          return;
-        }
-      }
-      if (sending.length > 0) {
-        if (mountedRef.current) setUploading(true);
-        const uploaded = await uploadAttachmentsForSend(environmentId, sending);
-        if (mountedRef.current) setUploading(false);
-        if (uploaded._tag === "Failed") {
-          settle(uploaded.message);
-          if (!mountedRef.current) {
-            void showAlert(m(msg("The message could not be sent.")), uploaded.message);
-          }
-          return;
-        }
-        references = uploaded.references;
-      }
-    }
     if (sideChat) {
       const reviewComments = takeReviewComments(
         props.threadRef,
@@ -1681,7 +1629,7 @@ export const Composer = memo(function Composer(props: {
     messageSent();
     messageSent = keepUnsentMessage(draftKey, reviewComments.text, mergedRecords);
     if (reviewComments.context !== undefined) void flushComposerDrafts();
-    if (reviewComments.text.length === 0 && references.length === 0) {
+    if (reviewComments.text.length === 0 && sending.length === 0) {
       settle(null);
       return;
     }
@@ -1694,47 +1642,51 @@ export const Composer = memo(function Composer(props: {
       approvals.length === 0 &&
       followUp === undefined &&
       compaction.compactsOnSend(reviewComments.text, keptFullHistory);
-    setSentOverSuggestion(composerKey, props.run?.promptSuggestion?.runId ?? null);
-    const result = await sendMessage({
+    const resolved = resolveThreadSend({
       ...props.threadRef,
-      text: reviewComments.text,
-      attachments: references,
-      ...(mergedRecords.length > 0 ? { context: { version: 1, records: mergedRecords } } : {}),
       ...(approvals.length > 0 ? { followUp: "steer" as const } : followUp ? { followUp } : {}),
       ...(controls ? { canSteer: controls.canSteer } : {}),
+      modelSelection: picks.selection,
+    });
+    if (resolved === null) {
+      settle(m(msg("This thread is still loading.")), reviewComments.restore);
+      return;
+    }
+    const { pick, dispatchMode, ...settings } = resolved;
+    // A message the thread does not show yet can switch its model, so this one names its own.
+    const followsPending =
+      appAtomRegistry.get(threadPendingRepliesAtom(scopedThreadKey(props.threadRef))).length > 0;
+    setSentOverSuggestion(composerKey, props.run?.promptSuggestion?.runId ?? null);
+    const saved = await enqueueReply({
+      ...props.threadRef,
+      ...settings,
+      ...(followsPending && pick ? { modelSelection: pick } : {}),
+      messageId: MessageId.make(randomUUID()),
+      commandId: CommandId.make(randomUUID()),
+      text: reviewComments.text,
+      attachments: sending,
+      ...(mergedRecords.length > 0 ? { context: { version: 1, records: mergedRecords } } : {}),
+      dispatchMode: compactFirst ? "queue" : dispatchMode === "auto" ? "start" : dispatchMode,
       ...(freshContext ? { freshContext: true } : {}),
       ...(compactFirst ? { compactFirst: true } : {}),
-      modelSelection: liveSelection,
-      onSent: messageSent,
+      createdAt: new Date().toISOString(),
     });
-    const failure =
-      result === null
-        ? appAtomRegistry.get(environmentThreadDetails.errorAtom(props.threadRef)) === null
-          ? "This thread is still loading."
-          : m(msg("Could not load conversation"))
-        : result._tag === "Failure"
-          ? atomCommandFailureMessage(result, m)
-          : null;
-    if (result?._tag === "Failure" && isBackgroundWorkRefusal(Cause.squash(result.cause))) {
-      props.run?.onBackgroundWorkRefusal();
-    }
-    if (failure !== null) {
+    if (saved !== true) {
       setSentOverSuggestion(composerKey, null);
-      if (wakeBeforeSend && !mountedRef.current) {
-        void showAlert(m(msg("The message could not be sent.")), failure);
-      }
-    } else {
-      reviewComments.commit();
-      if (freshContext) setFreshSessionPending(composerKey, false);
-      // A toggle made while this send was in flight belongs to the next message.
-      if (keptFullHistory) setKeepFullHistory(composerKey, false);
-      refreshReloadedSkills(reviewComments.text);
-      armLiveActivityForThread(
-        props.threadRef,
-        reviewComments.text.split("\n")[0]?.slice(0, 60) ?? "",
+      settle(
+        saved === null ? m(msg("Failed to save the queued message.")) : null,
+        reviewComments.restore,
       );
+      return;
     }
-    settle(failure, failure !== null ? reviewComments.restore : undefined);
+    // The outbox has the message and its files. A kill before this save would bring it back twice.
+    release();
+    void flushComposerDrafts();
+    reviewComments.commit();
+    if (freshContext) setFreshSessionPending(composerKey, false);
+    // A toggle made while this send was in flight belongs to the next message.
+    if (keptFullHistory) setKeepFullHistory(composerKey, false);
+    if (connected) refreshReloadedSkills(reviewComments.text);
   };
   const send = async (followUp?: ActiveTurnComposerAction) => {
     if (!canSend || sendInFlightRef.current || !attachmentsCurrent()) return;
@@ -1839,7 +1791,7 @@ export const Composer = memo(function Composer(props: {
       : m(msg("Send a message to decline and redirect the agent"))
     : (props.placeholder ?? m(msg("Ask anything")));
   // What blocks sending comes before the notice, which only a send clears.
-  const message = error ?? attachmentBlock ?? editExitNotice;
+  const message = error ?? attachmentBlock ?? notice?.text ?? null;
   const compatibility = local.provider?.compatibilityAdvisory;
   const advisory =
     compatibility?.message &&
@@ -1849,6 +1801,7 @@ export const Composer = memo(function Composer(props: {
   const promptSuggestion =
     editable &&
     controls?.busy !== true &&
+    unsentCount === 0 &&
     queuedEdit === null &&
     !freshSession &&
     props.run?.promptSuggestion?.runId !== sentOverSuggestionRunId
@@ -2037,7 +1990,7 @@ export const Composer = memo(function Composer(props: {
     const token = reference ? undefined : collectComposerInlineTokens(`${source} `)[0];
     const path =
       record?.kind === "mention" ? record.path : token?.type === "mention" ? token.value : null;
-    if (path !== null && props.run !== undefined) {
+    if (path !== null && (props.run !== undefined || cwd !== null)) {
       navigation.push("ThreadFile", { ...props.threadRef, path });
     }
   };
@@ -2324,11 +2277,7 @@ export const Composer = memo(function Composer(props: {
         </Text>
       )}
       {wakingSandboxLabel === null ? null : (
-        <ComposerNotice
-          icon="sun.max"
-          text={m(msg`Waking ${{ sandbox: wakingSandboxLabel }}…`)}
-          {...(pendingWakePreview ? { detail: pendingWakePreview } : {})}
-        />
+        <ComposerNotice icon="sun.max" text={m(msg`Waking ${{ sandbox: wakingSandboxLabel }}…`)} />
       )}
       <ComposerSurface radius={pillRadius}>
         {showAttachmentStrip ? (

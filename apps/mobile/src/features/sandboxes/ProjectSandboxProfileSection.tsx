@@ -1,18 +1,21 @@
 import { normalizeSandboxControlPlaneUrl } from "@t3tools/client-runtime/state/sandbox";
 import { resolveEffectiveDefaultProfile } from "@t3tools/client-runtime/state/sandbox-logic";
+import {
+  planScopedSettingsPatch,
+  resolveScopedSettingsTargets,
+  settingsFilterScope,
+  settingsTargetsScope,
+} from "@t3tools/client-runtime/state/scoped-server-settings";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import { AuthSettingsWriteScope } from "@t3tools/contracts/auth";
 import { type ServerSettingsPatch } from "@t3tools/contracts/settings";
-import { useGT } from "gt-react-native";
+import { useGT, useMessages } from "gt-react-native";
 
 import { CONTROL_PLANE_SANDBOX_HOST } from "../../state/sandbox-host";
 import { useEnvironmentScope } from "../../state/session";
 import { SettingsSection } from "../settings/components/SettingsSection";
 import type { SettingsTarget } from "../settings/settings-environment-filter";
-import {
-  planMobileScopedSettingsPatch,
-  resolveMobileSettingsTargets,
-} from "../settings/settings-scoped-server";
+import { canWriteSettingsNow } from "../settings/useScopedSettingsTargets";
 import { useSettingsWriter } from "../settings/useSettingsWriter";
 import { MenuSelectRow } from "./SandboxFormRows";
 import { useSandboxPreferences } from "./useSandboxHost";
@@ -27,9 +30,12 @@ export function ProjectSandboxProfileSection(props: {
   readonly title: string;
 }) {
   const gt = useGT();
+  const m = useMessages();
   const { member, environment } = props;
   const environmentId = environment.environmentId;
-  const targets = resolveMobileSettingsTargets([environment], [member]);
+  const targets = resolveScopedSettingsTargets(settingsFilterScope([environment], [member]), [
+    environment,
+  ]);
   const settings = targets[0]?.settings;
   const write = useSettingsWriter();
   const canWrite = useEnvironmentScope(environmentId, AuthSettingsWriteScope);
@@ -49,7 +55,15 @@ export function ProjectSandboxProfileSection(props: {
   );
 
   const save = (patch: ServerSettingsPatch) =>
-    write(targets, (latest) => planMobileScopedSettingsPatch(latest, true, patch));
+    write([environment], (current) =>
+      planScopedSettingsPatch(
+        settingsTargetsScope(targets, true),
+        current,
+        patch,
+        { canWrite: canWriteSettingsNow },
+        m,
+      ),
+    );
 
   if (!settings || (!status.data?.available && savedProfile === null)) return null;
 

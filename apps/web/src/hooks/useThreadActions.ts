@@ -560,7 +560,10 @@ export function useThreadActions() {
     return deletedSandbox ? AsyncResult.success(undefined) : result;
   };
 
-  const archiveThread = async (target: ScopedThreadRef, opts: { onArchived?: () => void } = {}) => {
+  const archiveThread = async (
+    target: ScopedThreadRef,
+    opts: { onArchived?: () => void; beforeNavigate?: (() => void) | undefined } = {},
+  ) => {
     const resolved = resolveThreadTarget(target);
     if (!resolved) return AsyncResult.success(undefined);
     const { thread, threadRef } = resolved;
@@ -618,6 +621,7 @@ export function useThreadActions() {
     });
 
     if (shouldNavigateToDraft && !navigatedDuringArchive) {
+      opts.beforeNavigate?.();
       if (deletedSandbox) {
         const preferred = resolvePreferredNewThreadProjectRef({
           projectRef: scopeProjectRef(thread.environmentId, thread.projectId),
@@ -652,7 +656,10 @@ export function useThreadActions() {
 
   const deleteThread = async (
     target: ScopedThreadRef,
-    opts: { deletedThreadKeys?: ReadonlySet<string> } = {},
+    opts: {
+      deletedThreadKeys?: ReadonlySet<string>;
+      beforeNavigate?: (() => void) | undefined;
+    } = {},
   ) => {
     const deletedSandbox = isDeletedSandboxEnvironment(target.environmentId);
     const permissionFailure = deletedSandbox ? null : threadOperationFailure(target, m);
@@ -1004,6 +1011,7 @@ export function useThreadActions() {
     clearDeletedThreadPanelState(threadRef);
 
     if (shouldNavigateToFallback && !navigatedDuringDelete) {
+      opts.beforeNavigate?.();
       const fallbackThread = fallbackThreadId
         ? readThreadShell(scopeThreadRef(threadRef.environmentId, fallbackThreadId))
         : null;

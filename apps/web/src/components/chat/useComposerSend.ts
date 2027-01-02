@@ -6,6 +6,7 @@ import {
   isClearComposerCommand,
   isSeppukuComposerCommand,
   isForkComposerCommand,
+  parseCaptainCommand,
   parseSideChatCommand,
 } from "@t3tools/shared/composerTrigger";
 import { readWorktreeBaseBranch } from "../../worktreeRepositoryChoiceStore";
@@ -122,6 +123,7 @@ import { resolveSharedThreadContextsForEnvironment } from "../../lib/sharedThrea
 import { isSbxSessionEnvironmentId } from "../../lib/sharedThreadContextBridge.logic";
 import { environmentServerConfigsAtom, serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
+import { readEnvironmentCaptainsEnabled } from "../../state/entities";
 import { startComposerTurn, threadEnvironment } from "../../state/threads";
 import { vcsEnvironment } from "../../state/vcs";
 import { runMobileComposerTransition } from "./draftHeroTransition";
@@ -300,6 +302,8 @@ interface ComposerSendInput {
   readonly freshSessionAvailable: boolean;
   /** `/seppuku` deletes this thread. */
   readonly onDeleteThread: (() => void) | undefined;
+  /** What `/captain` does here; undefined where it is unavailable. Resolves false if refused. */
+  readonly onBecomeCaptain: (() => Promise<boolean>) | undefined;
   readonly onForkLatest: ForkLatest | undefined;
   readonly resumeCompactionTokens: number | null;
   readonly usageLimitsKey: string | null;
@@ -417,6 +421,7 @@ export function useComposerSend(input: ComposerSendInput) {
     keepFullHistory,
     freshSessionAvailable,
     onDeleteThread,
+    onBecomeCaptain,
     onForkLatest,
     resumeCompactionTokens,
     usageLimitsKey,
@@ -573,6 +578,24 @@ export function useComposerSend(input: ComposerSendInput) {
       }
       await onForkLatest(clearCommand);
       return;
+    }
+
+    const captainCommand =
+      onBecomeCaptain && !detachedOverride && !directAnnotation
+        ? parseCaptainCommand(promptAtSend)
+        : null;
+    if (captainCommand && onBecomeCaptain) {
+      if (sendInFlightRef.current) return;
+      sendInFlightRef.current = true;
+      const became = await onBecomeCaptain().finally(() => {
+        sendInFlightRef.current = false;
+      });
+      if (!became || promptRef.current !== promptAtSend) return;
+      // The role is set, so only the words after the command are left to send, now or on a retry.
+      promptAtSend = captainCommand.prompt;
+      setComposerDraftPrompt(composerDraftTarget, promptAtSend);
+      if (!writeToEditor(promptAtSend)) return;
+      if (promptAtSend === "" && !draftHasNonPromptContent(composerDraftTarget)) return;
     }
 
     // Read before any wait; the composer on screen may belong to another thread after it.
@@ -2019,6 +2042,11 @@ export function useComposerSend(input: ComposerSendInput) {
     let turnStartSucceeded = false;
     if (failure === null && turnAttachmentsResult._tag === "Success") {
       const sendGroup = draftSendGroup(draftThread?.group, environmentId);
+      // Read live: a `/captain` in this same send set it after the last render.
+      const startsAsCaptain =
+        draftId !== null &&
+        useComposerDraftStore.getState().getDraftSession(draftId)?.captain === true &&
+        readEnvironmentCaptainsEnabled(environmentId);
       const bootstrap =
         isLocalDraftThread || prepareWorktree
           ? {
@@ -2034,6 +2062,7 @@ export function useComposerSend(input: ComposerSendInput) {
                       worktreePath: activeThread.worktreePath,
                       createdAt: activeThread.createdAt,
                       ...(sendGroup ? { group: sendGroup } : {}),
+                      ...(startsAsCaptain ? { captain: true } : {}),
                     },
                   }
                 : {

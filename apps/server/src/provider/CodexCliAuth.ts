@@ -1,11 +1,12 @@
-// oxlint-disable effecttsgo/node-builtin-import -- Loopback callback forwarding uses Node HTTP APIs.
-import * as NodeHttp from "node:http";
 import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { ProviderSetupError, type ProviderAuthMethod } from "@t3tools/contracts/providerSetup";
 import * as ProviderAuthFlow from "@t3tools/provider-core/server/providerAuthFlow";
 import { oauthCallbackUrl } from "@t3tools/shared/oauthCallback";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
+import * as HttpClient from "effect/http/HttpClient";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
@@ -18,7 +19,8 @@ import { withCodexAppServerClient } from "./CodexProvider.ts";
 
 const METHODS: ReadonlyArray<ProviderAuthMethod> = [
   { id: "chatgpt", name: "ChatGPT account", description: null, type: "agent" },
-  { id: "chatgptBrowser", name: "ChatGPT in browser", description: null, type: "agent" },
+  // A remote client defaults to a device code, which some accounts refuse; it can pick this instead.
+  { id: "chatgpt-browser", name: "Browser sign-in", description: null, type: "agent" },
   { id: "chatgptDeviceCode", name: "ChatGPT device code", description: null, type: "agent" },
   { id: "apiKey", name: "API key", description: null, type: "credentials" },
 ];
@@ -26,36 +28,17 @@ const METHODS: ReadonlyArray<ProviderAuthMethod> = [
 const isSpawnError = Schema.is(CodexErrors.CodexAppServerSpawnError);
 const isRequestError = Schema.is(CodexErrors.CodexAppServerRequestError);
 const SIGN_IN_URL = /^https?:\/\//i;
-const LOOPBACK_CALLBACK_URI = /^http:\/\/(?:127\.0\.0\.1|localhost):[1-9]\d{0,4}\/auth\/callback$/u;
 // Codex's text when the OpenAI auth server refuses device-code sign-in for this account or server.
 const DEVICE_CODE_DISABLED =
   /device code login is not enabled|device code request failed with status 40[34]/i;
 const DEVICE_CODE_DISABLED_DETAIL =
-  "ChatGPT refused device code sign-in. Turn on device code sign-in for Codex in ChatGPT security settings, or use an API key.";
+  "ChatGPT refused device code sign-in. Choose Browser sign-in or an API key. Turn on device code sign-in for Codex in ChatGPT security settings to use a device code.";
+
+function isLoopback(url: URL) {
+  return url.protocol === "http:" && (url.hostname === "127.0.0.1" || url.hostname === "localhost");
+}
 
 type LoginCompleted = CodexSchema.V2AccountLoginCompletedNotification;
-
-function parseCodexCliLoopbackCallback(authUrl: string): {
-  readonly redirectUri: string;
-  readonly port: number;
-  readonly state: string;
-} | null {
-  try {
-    const parsed = new URL(authUrl);
-    const redirectUris = parsed.searchParams.getAll("redirect_uri");
-    const states = parsed.searchParams.getAll("state");
-    if (redirectUris.length !== 1 || states.length !== 1 || !redirectUris[0] || !states[0]) {
-      return null;
-    }
-    const redirectUri = redirectUris[0];
-    if (!LOOPBACK_CALLBACK_URI.test(redirectUri)) return null;
-    const port = Number(new URL(redirectUri).port);
-    if (!Number.isInteger(port) || port < 1024 || port > 65_535) return null;
-    return { redirectUri, port, state: states[0] };
-  } catch {
-    return null;
-  }
-}
 
 /**
  * Sign-in for a Codex instance that uses the user's own Codex CLI login. Each flow starts its own
@@ -65,6 +48,8 @@ export const makeCodexCliAuth = Effect.fn("makeCodexCliAuth")(function* (options
   readonly instanceId: ProviderInstanceId;
   /** Instances that share this key share one Codex home, so one sign-in affects all of them. */
   readonly credentialKey: string;
+  /** Where Codex saves the login, unless it uses the system keyring. */
+  readonly authFile: string;
   readonly launch: {
     readonly binaryPath: string;
     readonly homePath?: string | undefined;
@@ -75,6 +60,10 @@ export const makeCodexCliAuth = Effect.fn("makeCodexCliAuth")(function* (options
   readonly onChanged: Effect.Effect<void>;
 }) {
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+  const fileSystem = yield* FileSystem.FileSystem;
+  const savedLogin = fileSystem
+    .readFileString(options.authFile)
+    .pipe(Effect.orElseSucceed(() => undefined));
   const failure = (operation: string, detail: string, cause?: unknown) =>
     new ProviderSetupError({
       instanceId: options.instanceId,
@@ -82,6 +71,46 @@ export const makeCodexCliAuth = Effect.fn("makeCodexCliAuth")(function* (options
       detail,
       ...(cause === undefined ? {} : { cause }),
     });
+
+  const browserCallback = (authUrl: string) => {
+    const params = URL.parse(authUrl)?.searchParams;
+    const state = params?.get("state");
+    const redirect = URL.parse(params?.get("redirect_uri") ?? "");
+    if (!state || !redirect || !isLoopback(redirect)) return undefined;
+
+    const failed = () =>
+      failure("complete", "Could not deliver the sign-in to Codex. Start again.");
+    return Effect.fnUntraced(
+      function* (value: string) {
+        let current = yield* Effect.try({
+          try: () => oauthCallbackUrl(value, redirect.href, state),
+          catch: () =>
+            failure("complete", "This redirect URL does not belong to the active Codex sign-in."),
+        });
+        const client = HttpClient.withScope(yield* HttpClient.HttpClient);
+        // Codex finishes login on /success. Only follow redirects on its own listener.
+        for (let hop = 0; hop < 4; hop++) {
+          const { status, headers } = yield* client
+            .get(current)
+            .pipe(Effect.scoped, Effect.mapError(failed));
+          if (status >= 200 && status < 300) return;
+          if (status < 300 || status >= 400 || !headers.location) break;
+          const next = URL.parse(headers.location, current.href);
+          if (!next || !isLoopback(next) || next.port !== redirect.port) break;
+          current = next;
+        }
+        return yield* failed();
+      },
+      (effect) =>
+        effect.pipe(
+          Effect.provide(FetchHttpClient.layer),
+          Effect.provideService(FetchHttpClient.RequestInit, { redirect: "manual" }),
+          // Both the callback and the success URL contain credentials.
+          Effect.withTracerEnabled(false),
+          Effect.timeoutOrElse({ duration: "10 seconds", orElse: () => Effect.fail(failed()) }),
+        ),
+    );
+  };
 
   const openClient = (operation: string) =>
     withCodexAppServerClient({ ...options.launch, cwd: process.cwd() }).pipe(
@@ -123,70 +152,21 @@ export const makeCodexCliAuth = Effect.fn("makeCodexCliAuth")(function* (options
     yield* options.onChanged;
   });
 
-  const forwardCodexCliCallback = (callbackUrl: URL, port: number) =>
-    Effect.callback<void, ProviderSetupError>((resume) => {
-      let settled = false;
-      const failForward = () => {
-        if (settled) return;
-        settled = true;
-        resume(
-          Effect.fail(
-            failure("complete", "Could not deliver the sign-in redirect to Codex. Start again."),
-          ),
-        );
-      };
-      const req = NodeHttp.request(
-        {
-          host: "127.0.0.1",
-          port,
-          method: "GET",
-          path: `${callbackUrl.pathname}${callbackUrl.search}`,
-          headers: { host: callbackUrl.host },
-          agent: false,
-        },
-        (res) => {
-          res.resume();
-          const status = res.statusCode ?? 0;
-          if (status >= 200 && status < 400) {
-            if (!settled) {
-              settled = true;
-              resume(Effect.void);
-            }
-          } else {
-            failForward();
-          }
-        },
-      );
-      req.setTimeout(10_000, () => {
-        req.destroy();
-        failForward();
-      });
-      req.on("error", () => {
-        failForward();
-      });
-      req.end();
-      return Effect.sync(() => {
-        settled = true;
-        req.destroy();
-      });
-    });
-
   const startChatGptLogin = Effect.fnUntraced(function* (
     client: CodexClient.CodexAppServerClient["Service"],
-    context: ProviderAuthFlow.ProviderAuthFlowContext,
     methodId: string,
+    context: ProviderAuthFlow.ProviderAuthFlowContext,
   ) {
     const requestLogin = (type: "chatgpt" | "chatgptDeviceCode") =>
       client.request("account/login/start", { type });
 
-    if (methodId === "chatgptBrowser") {
-      return yield* requestLogin("chatgpt").pipe(
-        Effect.mapError((cause) =>
-          loginFailure(isRequestError(cause) ? cause.errorMessage : null, cause),
-        ),
-      );
-    }
-    if (methodId === "chatgptDeviceCode" || context.callbackMode === "server") {
+    // Only a client on this machine (server mode) reaches the CLI's localhost callback itself;
+    // other clients use a device code unless they chose browser sign-in and paste the redirect.
+    if (
+      methodId === "chatgptDeviceCode" ||
+      methodId === "chatgpt-browser" ||
+      context.callbackMode === "server"
+    ) {
       return yield* requestLogin(
         methodId === "chatgptDeviceCode" ? "chatgptDeviceCode" : "chatgpt",
       ).pipe(
@@ -196,10 +176,9 @@ export const makeCodexCliAuth = Effect.fn("makeCodexCliAuth")(function* (options
       );
     }
 
+    // The default method falls back to browser sign-in when ChatGPT refuses a device code.
     const deviceResult = yield* requestLogin("chatgptDeviceCode").pipe(Effect.result);
-    if (deviceResult._tag === "Success") {
-      return deviceResult.success;
-    }
+    if (deviceResult._tag === "Success") return deviceResult.success;
     const cause = deviceResult.failure;
     const message = isRequestError(cause) ? cause.errorMessage : null;
     if (!message || !DEVICE_CODE_DISABLED.test(message)) {
@@ -211,7 +190,7 @@ export const makeCodexCliAuth = Effect.fn("makeCodexCliAuth")(function* (options
       Option.isSome(fallback) &&
       fallback.value.type === "chatgpt" &&
       SIGN_IN_URL.test(fallback.value.authUrl) &&
-      parseCodexCliLoopbackCallback(fallback.value.authUrl) !== null
+      browserCallback(fallback.value.authUrl) !== undefined
     ) {
       return fallback.value;
     }
@@ -225,15 +204,15 @@ export const makeCodexCliAuth = Effect.fn("makeCodexCliAuth")(function* (options
 
   const signInWithChatGpt = Effect.fnUntraced(function* (
     client: CodexClient.CodexAppServerClient["Service"],
-    context: ProviderAuthFlow.ProviderAuthFlowContext,
     methodId: string,
+    context: ProviderAuthFlow.ProviderAuthFlowContext,
   ) {
     // Register before starting: Codex may report completion before the start response is read.
     const completions = yield* Queue.unbounded<LoginCompleted>();
     yield* client.handleServerNotification("account/login/completed", (notification) =>
       Queue.offer(completions, notification).pipe(Effect.asVoid),
     );
-    const started = yield* startChatGptLogin(client, context, methodId);
+    const started = yield* startChatGptLogin(client, methodId, context);
     if (started.type !== "chatgpt" && started.type !== "chatgptDeviceCode")
       return yield* failure("start", "Codex returned an unexpected sign-in response.");
     const { loginId } = started;
@@ -249,90 +228,33 @@ export const makeCodexCliAuth = Effect.fn("makeCodexCliAuth")(function* (options
     const url = started.type === "chatgpt" ? started.authUrl : started.verificationUrl;
     if (!SIGN_IN_URL.test(url))
       return yield* failure("start", "Codex returned an invalid sign-in link.");
-
-    const awaitCompletion = Effect.gen(function* () {
-      while (true) {
-        const notification = yield* Queue.take(completions);
-        if (notification.loginId === loginId) return notification;
-      }
-    });
-
-    let completed: LoginCompleted;
     if (started.type === "chatgpt") {
-      const loopback = parseCodexCliLoopbackCallback(url);
-      if (loopback !== null) {
-        const submittedCallback = yield* Deferred.make<URL>();
-        const forwardError = yield* Deferred.make<ProviderSetupError>();
-        let callbackSubmitted = false;
-        yield* context.setInteraction(
-          {
-            type: "browser",
-            id: "browser",
-            url,
-            requiresConsent: false,
-            acceptsCallback: true,
-          },
-          undefined,
-          (callbackUrl) =>
-            Effect.suspend(() => {
-              let validated: URL;
-              try {
-                validated = oauthCallbackUrl(callbackUrl, loopback.redirectUri, loopback.state);
-              } catch {
-                return Effect.fail(
-                  failure(
-                    "complete",
-                    "This redirect URL does not belong to the active Codex sign-in.",
-                  ),
-                );
-              }
-              if (callbackSubmitted) {
-                return Effect.fail(
-                  failure(
-                    "complete",
-                    "The sign-in response was already sent. Wait for Codex to finish.",
-                  ),
-                );
-              }
-              callbackSubmitted = true;
-              return Deferred.succeed(submittedCallback, validated).pipe(Effect.asVoid);
-            }),
-        );
-        // Forward the localhost callback outside ProviderAuthFlow's lock so cancel stays unblocked.
-        yield* Deferred.await(submittedCallback).pipe(
-          Effect.flatMap((validated) =>
-            context.verifying.pipe(
-              Effect.andThen(forwardCodexCliCallback(validated, loopback.port)),
-            ),
-          ),
-          Effect.catch((error) => Deferred.succeed(forwardError, error).pipe(Effect.asVoid)),
-          Effect.forkScoped,
-        );
-        completed = yield* Effect.raceFirst(
-          awaitCompletion,
-          Effect.raceFirst(
-            stopped(client),
-            Deferred.await(forwardError).pipe(Effect.flatMap(Effect.fail)),
-          ),
-        );
-      } else {
-        yield* context.setInteraction({
+      const complete = context.callbackMode === "server" ? undefined : browserCallback(url);
+      yield* context.setInteraction(
+        {
           type: "browser",
           id: "browser",
           url,
           requiresConsent: false,
-          acceptsCallback: false,
-        });
-        completed = yield* Effect.raceFirst(awaitCompletion, stopped(client));
-      }
+          acceptsCallback: complete !== undefined,
+        },
+        undefined,
+        complete,
+      );
     } else {
       const userCode = started.userCode.trim();
       if (!userCode || userCode.length > 256)
         return yield* failure("start", "Codex returned an invalid device code.");
       yield* context.setInteraction({ type: "deviceCode", id: "deviceCode", url, userCode });
-      completed = yield* Effect.raceFirst(awaitCompletion, stopped(client));
     }
 
+    const awaitCompletion = Effect.gen(function* () {
+      while (true) {
+        const notification = yield* Queue.take(completions);
+        if (notification.loginId == null || notification.loginId === loginId) return notification;
+      }
+    });
+    const completed = yield* Effect.raceFirst(awaitCompletion, stopped(client));
     pending = false;
     if (!completed.success) return yield* loginFailure(completed.error, completed.error);
     yield* confirm(client, context);
@@ -369,9 +291,20 @@ export const makeCodexCliAuth = Effect.fn("makeCodexCliAuth")(function* (options
     methodId: string,
     context: ProviderAuthFlow.ProviderAuthFlowContext,
   ) {
+    const before = yield* savedLogin;
+    // Runs once this sign-in's Codex has exited. Codex can save an account and still report a
+    // cancel or a failure, so only an unchanged file means the old sessions can stay.
+    yield* Effect.addFinalizer(() =>
+      savedLogin.pipe(
+        Effect.flatMap((after) =>
+          before !== undefined && after === before ? Effect.void : context.credentialsChanged,
+        ),
+        Effect.ignore,
+      ),
+    );
     const client = yield* openClient("start");
     if (methodId === "apiKey") return yield* signInWithApiKey(client, context);
-    return yield* signInWithChatGpt(client, context, methodId);
+    return yield* signInWithChatGpt(client, methodId, context);
   });
 
   const logout = Effect.scoped(

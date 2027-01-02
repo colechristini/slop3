@@ -2,8 +2,16 @@ import { CommandId, ProjectId, type ThreadId } from "@t3tools/contracts/baseSche
 import { GitCommandError, type GitManagerServiceError } from "@t3tools/contracts/git";
 import type { ProjectScript } from "@t3tools/contracts/project";
 import { VcsProcessSpawnError } from "@t3tools/contracts/vcs";
-import { foldLatinDiacritics, newProjectFolderName } from "@t3tools/shared/path";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import {
+  foldLatinDiacritics,
+  isAbsolutePath,
+  isExplicitRelativePath,
+  isWindowsAbsolutePath,
+  newProjectFolderName,
+  normalizeProjectPathForComparison,
+} from "@t3tools/shared/path";
+import { namedProjectId } from "@t3tools/shared/projectSettings";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -123,10 +131,29 @@ export class InvalidNewProjectsDirectoryError extends Schema.TaggedError<Invalid
   }
 }
 
+export class NamedProjectsRootError extends Schema.TaggedError<NamedProjectsRootError>()(
+  "NamedProjectsRootError",
+  {
+    folder: Schema.String,
+    reason: Schema.Literals(["invalid", "missing", "unwritable"]),
+    cause: Schema.optional(Schema.Defect()),
+  },
+) {
+  override get message(): string {
+    const problem = {
+      invalid: `"${this.folder}" is not a full folder path on this machine.`,
+      missing: `The folder ${this.folder} does not exist.`,
+      unwritable: `Could not write to ${this.folder}.`,
+    }[this.reason];
+    return `${problem} Check Projects folder in Settings → Threads.`;
+  }
+}
+
 export type NamedProjectError =
   | NamedProjectFolderError
   | NamedProjectCreateError
-  | InvalidNewProjectsDirectoryError;
+  | InvalidNewProjectsDirectoryError
+  | NamedProjectsRootError;
 
 /** Null for filesystem roots or settings not absolute on this host, including synced foreign-platform paths. */
 export function resolveNewProjectsDirectory(
@@ -136,6 +163,28 @@ export function resolveNewProjectsDirectory(
   home: string,
 ): string | null {
   return resolveWorktreesDirectory(setting.trim(), defaultDir, path, home);
+}
+
+/**
+ * Where named projects go for the `addProjectBaseDirectory` setting, read as the Add project
+ * browser reads it. Null when the path belongs to another OS or is relative to an open project.
+ */
+export function resolveNamedProjectsRoot(
+  setting: string,
+  defaultRoot: string,
+  path: Path.Path,
+  home: string,
+): string | null {
+  if (setting === "") return defaultRoot;
+  const folder = setting.startsWith("~\\") ? setting.replaceAll("\\", "/") : setting;
+  if (isExplicitRelativePath(folder)) return null;
+  if (path.sep === "/" && isWindowsAbsolutePath(folder)) return null;
+  const root = isAbsolutePath(folder)
+    ? path.resolve(folder)
+    : path.resolve(path.join(home, folder === "~" ? "" : folder.replace(/^~\//, "")));
+  return normalizeProjectPathForComparison(root) === normalizeProjectPathForComparison(defaultRoot)
+    ? defaultRoot
+    : root;
 }
 
 export class ManagedProjectFolders extends Context.Service<
@@ -157,11 +206,13 @@ export class ManagedProjectFolders extends Context.Service<
       readonly threadId: ThreadId;
       readonly text: string;
     }) => Effect.Effect<Option.Option<string>, ScratchFolderError>;
-    /** Default folder (`<baseDir>/projects`) when `newProjectsDirectory` is empty. */
+    /** T3's own folder for named projects, used while no New projects or projects folder is set. */
     readonly namedProjectsRoot: string;
     /** Removes failed/cancelled creations' folders only while no project owns them. */
     readonly createNamedProject: (input: {
       readonly name: string;
+      /** Create in the chosen projects folder. Older clients expect `namedProjectsRoot`. */
+      readonly useProjectsFolder?: boolean;
       readonly scripts?: readonly ProjectScript[];
     }) => Effect.Effect<
       {
@@ -534,39 +585,69 @@ const make = Effect.gen(function* () {
 
   const claimNamedFolder = Effect.fn("ManagedProjectFolders.claimNamedFolder")(function* (
     name: string,
+    useProjectsFolder: boolean,
   ) {
-    const configuredDirectory = (yield* serverSettings.getSettings.pipe(
-      Effect.orElseSucceed(() => ({ newProjectsDirectory: "" })),
-    )).newProjectsDirectory;
-    const targetRoot = resolveNewProjectsDirectory(
-      configuredDirectory,
-      namedProjectsRoot,
-      path,
-      yield* HostProcess.HomeDirectory,
+    const settings = yield* serverSettings.getSettings.pipe(
+      Effect.mapError((cause) => new NamedProjectFolderError({ folder: namedProjectsRoot, cause })),
     );
-    if (targetRoot === null) {
-      return yield* new InvalidNewProjectsDirectoryError({ directory: configuredDirectory });
+    const home = yield* HostProcess.HomeDirectory;
+    // The New projects folder, when set, takes every new project and is created on demand.
+    const newProjectsDirectory = settings.newProjectsDirectory.trim();
+    const setting =
+      newProjectsDirectory !== ""
+        ? newProjectsDirectory
+        : useProjectsFolder
+          ? settings.addProjectBaseDirectory
+          : "";
+    const root =
+      newProjectsDirectory !== ""
+        ? resolveNewProjectsDirectory(newProjectsDirectory, namedProjectsRoot, path, home)
+        : resolveNamedProjectsRoot(setting, namedProjectsRoot, path, home);
+    if (root === null) {
+      return yield* newProjectsDirectory !== ""
+        ? new InvalidNewProjectsDirectoryError({ directory: newProjectsDirectory })
+        : new NamedProjectsRootError({ folder: setting, reason: "invalid" });
     }
-    const realRoot = yield* fileSystem
-      .realPath(targetRoot)
-      .pipe(Effect.orElseSucceed(() => targetRoot));
-    if (isFilesystemRoot(realRoot, path)) {
-      return yield* new InvalidNewProjectsDirectoryError({ directory: configuredDirectory });
+    const custom = newProjectsDirectory === "" && root !== namedProjectsRoot;
+    if (custom) {
+      // A missing folder is often an unplugged drive or another machine's path, so never create it.
+      const info = yield* fileSystem
+        .stat(root)
+        .pipe(
+          Effect.catch((cause) =>
+            cause.reason._tag === "NotFound"
+              ? Effect.succeed(null)
+              : Effect.fail(
+                  new NamedProjectsRootError({ folder: root, reason: "unwritable", cause }),
+                ),
+          ),
+        );
+      if (info?.type !== "Directory") {
+        return yield* new NamedProjectsRootError({ folder: root, reason: "missing" });
+      }
+    } else {
+      if (newProjectsDirectory !== "") {
+        const realRoot = yield* fileSystem.realPath(root).pipe(Effect.orElseSucceed(() => root));
+        if (isFilesystemRoot(realRoot, path)) {
+          return yield* new InvalidNewProjectsDirectoryError({ directory: newProjectsDirectory });
+        }
+      }
+      yield* fileSystem
+        .makeDirectory(root, { recursive: true })
+        .pipe(Effect.mapError((cause) => new NamedProjectFolderError({ folder: root, cause })));
     }
-    yield* fileSystem
-      .makeDirectory(targetRoot, { recursive: true })
-      .pipe(Effect.mapError((cause) => new NamedProjectFolderError({ folder: targetRoot, cause })));
     const folderName = newProjectFolderName(name);
-    const claimed = yield* claimFreeFolder(
+    const claimed = yield* claimFreeFolder<NamedProjectError>(
       (attempt) =>
         Effect.succeed(
           attempt > MAX_NAMED_FOLDER_ATTEMPTS
             ? Option.none()
-            : Option.some(
-                path.join(targetRoot, attempt === 1 ? folderName : `${folderName}-${attempt}`),
-              ),
+            : Option.some(path.join(root, attempt === 1 ? folderName : `${folderName}-${attempt}`)),
         ),
-      (folder, cause) => new NamedProjectFolderError({ folder, cause }),
+      (folder, cause) =>
+        custom
+          ? new NamedProjectsRootError({ folder: root, reason: "unwritable", cause })
+          : new NamedProjectFolderError({ folder, cause }),
       // A project whose folder was removed from disk still owns its path. Checked after the claim
       // because getByWorkspaceRoot fails on a missing folder.
       (folder) =>
@@ -577,7 +658,7 @@ const make = Effect.gen(function* () {
     );
     if (Option.isSome(claimed)) return claimed.value;
     return yield* new NamedProjectFolderError({
-      folder: path.join(targetRoot, folderName),
+      folder: path.join(root, folderName),
       cause: `Every folder name for "${folderName}" is taken.`,
     });
   });
@@ -629,7 +710,7 @@ const make = Effect.gen(function* () {
   const createNamedProject: ManagedProjectFolders["Service"]["createNamedProject"] = Effect.fn(
     "ManagedProjectFolders.createNamedProject",
   )(function* (input) {
-    const workspaceRoot = yield* claimNamedFolder(input.name);
+    const workspaceRoot = yield* claimNamedFolder(input.name, input.useProjectsFolder === true);
     const removeFolder = fileSystem
       .remove(workspaceRoot, { recursive: true })
       .pipe(Effect.ignoreCause);
@@ -645,7 +726,7 @@ const make = Effect.gen(function* () {
     const project = yield* projects
       .create({
         commandId: CommandId.make(`named-project:${id}`),
-        projectId: ProjectId.make(id),
+        projectId: namedProjectId(id),
         title: input.name,
         workspaceRoot,
         ...(input.scripts === undefined ? {} : { scripts: input.scripts }),

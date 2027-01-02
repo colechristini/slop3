@@ -566,6 +566,9 @@ export const resolveServerConfig = Effect.fn("config.resolveServerConfig")(funct
         ? env.sharedSessionsDir.trim()
         : undefined,
     ...(secretRequestPersistence === undefined ? {} : { secretRequestPersistence }),
+    ...(Option.contains(normalizedFlags.tailscaleServeEnabled, true)
+      ? { tailscaleServeRequested: true }
+      : {}),
   };
 
   return config;

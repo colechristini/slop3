@@ -4,6 +4,7 @@ import type { SandboxSleepState } from "./sandboxLogic.ts";
 import { isSandboxSleepStateSuppressingLiveWork } from "./threadStatus.ts";
 import {
   activeOrderKeyAt,
+  activeThreadAnchorTimestampMs,
   sortActiveThreadsByOrderKey,
   type ActiveOrder,
   toSortableTimestamp,
@@ -21,6 +22,7 @@ type WorkingThreadInput = Pick<
   | "latestRun"
   | "runtime"
   | "remoteWorking"
+  | "hasWorkingSideChat"
 > & {
   readonly connectionPhase?: EnvironmentThreadShell["connectionPhase"] | undefined;
   readonly sandboxSleepState?: SandboxSleepState | null | undefined;
@@ -31,21 +33,25 @@ function isThreadWorkingWithSleepState(
   sandboxSleepState: SandboxSleepState | null | undefined,
 ): boolean {
   if ((thread.pendingGuestMessageCount ?? 0) > 0) return false;
-  return isThreadRunWorkingWithSleepState(thread, sandboxSleepState);
+  return threadIsWorking(thread, sandboxSleepState, thread.hasWorkingSideChat === true);
 }
 
 export function isThreadWorking(thread: WorkingThreadInput): boolean {
   return isThreadWorkingWithSleepState(thread, thread.sandboxSleepState);
 }
 
-/** Like `isThreadWorking`, but a pending guest request does not pause the run itself. */
+/**
+ * Like `isThreadWorking`, but a pending guest request does not pause the run itself, and
+ * a working side chat does not hold the thread.
+ */
 export function isThreadRunWorking(thread: WorkingThreadInput): boolean {
-  return isThreadRunWorkingWithSleepState(thread, thread.sandboxSleepState);
+  return threadIsWorking(thread, thread.sandboxSleepState, false);
 }
 
-function isThreadRunWorkingWithSleepState(
+function threadIsWorking(
   thread: WorkingThreadInput,
   sandboxSleepState: SandboxSleepState | null | undefined,
+  heldBySideChat: boolean,
 ): boolean {
   if (isSandboxSleepStateSuppressingLiveWork(sandboxSleepState, thread.connectionPhase)) {
     return false;
@@ -53,7 +59,13 @@ function isThreadRunWorkingWithSleepState(
   if (thread.hasPendingApprovals || thread.hasPendingUserInput) return false;
   if (thread.pendingSubagentRequest != null) return false;
   if (thread.remoteWorking) return true;
-  if (!threadRuntimeIsActive(thread.runtime) && thread.runtime?.status !== "idle") return false;
+  if (
+    !heldBySideChat &&
+    !threadRuntimeIsActive(thread.runtime) &&
+    thread.runtime?.status !== "idle"
+  ) {
+    return false;
+  }
   const run = thread.latestRun;
   const runSettled =
     run !== null &&
@@ -90,7 +102,10 @@ type InboxThreadInput = Pick<
   "id" | "environmentId" | "createdAt" | "unsettledAt" | "latestRun"
 > &
   Partial<
-    Pick<EnvironmentThreadShell, "activeOrderKey" | "activeOrderAt" | "archivedAt" | "group">
+    Pick<
+      EnvironmentThreadShell,
+      "activeOrderKey" | "activeOrderAt" | "archivedAt" | "captain" | "group"
+    >
   >;
 
 const ORDER_CLOCK_SKEW_MS = 60_000;
@@ -107,9 +122,13 @@ function inboxThreadSortKey(thread: InboxThreadInput, observedReturnAt?: number)
 }
 
 function computeInboxThreadSortKey(thread: InboxThreadInput, observedReturnAt?: number): string {
+  // Every report from its threads wakes a captain, so its runs are not returns and never move it.
+  if (thread.captain) {
+    const placedAt = activeThreadAnchorTimestampMs(thread);
+    return arrangedInboxKey(thread, placedAt) ?? activeOrderKeyAt(placedAt);
+  }
   const returnedAt = Math.max(
-    toSortableTimestamp(thread.createdAt) ?? 0,
-    toSortableTimestamp(thread.unsettledAt ?? undefined) ?? 0,
+    activeThreadAnchorTimestampMs(thread),
     toSortableTimestamp(thread.latestRun?.requestedAt ?? undefined) ?? 0,
     toSortableTimestamp(thread.latestRun?.completedAt ?? undefined) ?? 0,
   );
@@ -150,6 +169,7 @@ const originReturns = new Map<string, number>();
 // This client then uses the return it saw before. A client that never saw it uses the formation
 // time: the latest place the thread could have had, and exact when it opened the child mid-run.
 function inboxOriginAt(thread: InboxThreadInput, formedAt: number): number {
+  if (thread.captain) return 0;
   const requestedAt = toSortableTimestamp(thread.latestRun?.requestedAt ?? undefined) ?? 0;
   const completedAt = toSortableTimestamp(thread.latestRun?.completedAt ?? undefined) ?? 0;
   const key = `${thread.environmentId}:${thread.id}:${formedAt}`;

@@ -286,7 +286,7 @@ const make = Effect.gen(function* () {
       const lfsNotice = formatLfsNotice(packed?.lfs, extras);
       const messages = yield* readHandoffConversation(
         threads,
-        input.threadId,
+        thread,
         subagentReports(subagents, extras),
       );
       return {

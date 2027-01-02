@@ -350,6 +350,8 @@ const Preferences = Schema.Struct({
   sandboxNameScript: SandboxNameScript,
   /** Days a saved sandbox connection may go unused before it is removed; null keeps them. */
   sandboxConnectionRetentionDays: SandboxConnectionRetentionDays,
+  /** List untouched Antigravity quotas for Claude and GPT models too. */
+  usageLimitsShowOtherModels: Schema.Boolean,
 });
 export type Preferences = typeof Preferences.Type;
 
@@ -420,6 +422,7 @@ export const DEFAULT_PREFERENCES: Preferences = {
   usagePagePreferences: DEFAULT_USAGE_PAGE_PREFERENCES,
   sandboxNameScript: "latin",
   sandboxConnectionRetentionDays: DEFAULT_SANDBOX_CONNECTION_RETENTION_DAYS,
+  usageLimitsShowOtherModels: false,
 };
 
 const decodeJson = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
@@ -720,6 +723,10 @@ export function decodePreferences(raw: string | undefined): Preferences {
       SandboxConnectionRetentionDays,
       record.sandboxConnectionRetentionDays,
       DEFAULT_PREFERENCES.sandboxConnectionRetentionDays,
+    ),
+    usageLimitsShowOtherModels: boolOr(
+      record.usageLimitsShowOtherModels,
+      DEFAULT_PREFERENCES.usageLimitsShowOtherModels,
     ),
   };
 }

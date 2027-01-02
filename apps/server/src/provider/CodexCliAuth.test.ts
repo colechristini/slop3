@@ -29,9 +29,9 @@ const makeHarness = Effect.fn("CodexCliAuth.test.makeHarness")(function* (
     | "complete"
     | "hang"
     | "deviceCodeDisabled"
-    | "deviceCodeDisabledLoopback"
-    | "loopbackCallback"
-    | "rejectApiKey",
+    | "deviceCodeDisabledRedirect"
+    | "rejectApiKey"
+    | "redirect",
   options: { readonly missingBinary?: boolean } = {},
 ) {
   const fileSystem = yield* FileSystem.FileSystem;
@@ -49,6 +49,7 @@ const makeHarness = Effect.fn("CodexCliAuth.test.makeHarness")(function* (
   const controller = yield* makeCodexCliAuth({
     instanceId,
     credentialKey: "codex:test",
+    authFile: path.join(dir, "auth.json"),
     launch: {
       binaryPath: options.missingBinary ? path.join(dir, "missing-codex") : binaryPath,
       homePath: dir,
@@ -97,7 +98,7 @@ it.live.each([
     {
       type: "browser",
       id: "browser",
-      url: "https://auth.openai.com/oauth/authorize?state=s",
+      url: "https://auth.openai.com/oauth/authorize?state=s&redirect_uri=http://localhost:1455/auth/callback",
       requiresConsent: false,
       acceptsCallback: false,
     },
@@ -147,10 +148,10 @@ it.live.each([
     }).pipe(Effect.scoped, provide),
 );
 
-it.live("explains how to enable device code sign-in when ChatGPT refuses it", () =>
+it.live("explains how to enable device code sign-in when ChatGPT refuses an explicit one", () =>
   Effect.gen(function* () {
     const h = yield* makeHarness("deviceCodeDisabled");
-    yield* h.controller.start("owner", undefined, "chatgpt", undefined, "client");
+    yield* h.controller.start("owner", undefined, "chatgptDeviceCode", undefined, "client");
     const failed = yield* h.phase("failed");
     assert.include(failed.message, "Turn on device code sign-in for Codex in ChatGPT security");
   }).pipe(Effect.scoped, provide),
@@ -215,94 +216,50 @@ it.live("reports a missing Codex binary as not installed", () =>
   }).pipe(Effect.scoped, provide),
 );
 
-it.live(
-  "forwards loopback OAuth callbacks for chatgptBrowser in client mode and rejects foreign redirects",
-  () =>
-    Effect.gen(function* () {
-      const h = yield* makeHarness("loopbackCallback");
-      const started = yield* h.controller.start(
-        "owner",
-        undefined,
-        "chatgptBrowser",
-        undefined,
-        "client",
-      );
-      const waiting = yield* h.phase("waiting");
-      assert.strictEqual(waiting.interaction?.type, "browser");
-      if (waiting.interaction?.type !== "browser") throw new Error("expected browser interaction");
-      assert.isTrue(waiting.interaction.acceptsCallback);
-
-      const authUrl = new URL(waiting.interaction.url);
-      const redirectUri = authUrl.searchParams.get("redirect_uri")!;
-      const state = authUrl.searchParams.get("state")!;
-      const port = Number(new URL(redirectUri).port);
-
-      const wrongState = yield* h.controller.complete!("owner", {
-        flowId: started.flowId!,
-        callbackUrl: `${redirectUri}?state=wrong&code=abc`,
-      }).pipe(Effect.flip);
-      assert.include(wrongState.detail, "does not belong");
-
-      const wrongPort = yield* h.controller.complete!("owner", {
-        flowId: started.flowId!,
-        callbackUrl: `http://127.0.0.1:${port + 1}/auth/callback?state=${state}&code=abc`,
-      }).pipe(Effect.flip);
-      assert.include(wrongPort.detail, "does not belong");
-
-      // Accepts a valid redirect URL copied without its scheme.
-      const callbackWithoutScheme = `${redirectUri}?state=${state}&code=good-code`.slice(
-        "http://".length,
-      );
-      yield* h.controller.complete!("owner", {
-        flowId: started.flowId!,
-        callbackUrl: callbackWithoutScheme,
-      });
-
-      const done = yield* h.phase("succeeded");
-      assert.strictEqual(done.credentialOwner, "provider");
-      assert.strictEqual(h.changed(), 1);
-    }).pipe(Effect.scoped, provide),
+it.live("rejects stale state and off-listener redirects before accepting a valid retry", () =>
+  Effect.gen(function* () {
+    const h = yield* makeHarness("redirect");
+    const { flowId } = yield* h.controller.start(
+      "owner",
+      undefined,
+      "chatgpt-browser",
+      undefined,
+      "client",
+    );
+    const { interaction } = yield* h.phase("waiting");
+    if (interaction?.type !== "browser") return assert.fail("Expected a browser sign-in");
+    assert.isTrue(interaction.acceptsCallback);
+    const redirect = new URL(interaction.url).searchParams.get("redirect_uri");
+    const submit = (query: string) =>
+      h.controller.complete("owner", { flowId: flowId!, callbackUrl: `${redirect}?${query}` });
+    assert.strictEqual((yield* Effect.result(submit("state=wrong&code=ok")))._tag, "Failure");
+    assert.strictEqual((yield* Effect.result(submit("state=s&code=external")))._tag, "Failure");
+    assert.strictEqual(h.changed(), 0);
+    yield* submit("state=s&code=ok");
+    assert.strictEqual((yield* h.phase("succeeded")).credentialOwner, "provider");
+    assert.strictEqual(h.changed(), 1);
+  }).pipe(Effect.scoped, provide),
 );
 
-it.live(
-  "falls back from disabled device code to loopback browser sign-in unless chatgptDeviceCode was explicit",
-  () =>
-    Effect.gen(function* () {
-      const explicit = yield* makeHarness("deviceCodeDisabledLoopback");
-      yield* explicit.controller.start(
-        "owner",
-        undefined,
-        "chatgptDeviceCode",
-        undefined,
-        "client",
-      );
-      const explicitFailed = yield* explicit.phase("failed");
-      assert.include(
-        explicitFailed.message,
-        "Turn on device code sign-in for Codex in ChatGPT security",
-      );
-
-      const fallback = yield* makeHarness("deviceCodeDisabledLoopback");
-      const started = yield* fallback.controller.start(
-        "owner",
-        undefined,
-        "chatgpt",
-        undefined,
-        "client",
-      );
-      const waiting = yield* fallback.phase("waiting");
-      assert.strictEqual(waiting.interaction?.type, "browser");
-      if (waiting.interaction?.type !== "browser") throw new Error("expected browser interaction");
-      assert.isTrue(waiting.interaction.acceptsCallback);
-
-      const authUrl = new URL(waiting.interaction.url);
-      const redirectUri = authUrl.searchParams.get("redirect_uri")!;
-      const state = authUrl.searchParams.get("state")!;
-      yield* fallback.controller.complete!("owner", {
-        flowId: started.flowId!,
-        callbackUrl: `${redirectUri}?state=${state}&code=fallback-code`,
-      });
-      yield* fallback.phase("succeeded");
-      assert.strictEqual(fallback.changed(), 1);
-    }).pipe(Effect.scoped, provide),
+it.live("falls back from a refused device code to browser sign-in with a pasted redirect", () =>
+  Effect.gen(function* () {
+    const h = yield* makeHarness("deviceCodeDisabledRedirect");
+    const { flowId } = yield* h.controller.start(
+      "owner",
+      undefined,
+      "chatgpt",
+      undefined,
+      "client",
+    );
+    const { interaction } = yield* h.phase("waiting");
+    if (interaction?.type !== "browser") return assert.fail("Expected a browser sign-in");
+    assert.isTrue(interaction.acceptsCallback);
+    const redirect = new URL(interaction.url).searchParams.get("redirect_uri");
+    yield* h.controller.complete("owner", {
+      flowId: flowId!,
+      callbackUrl: `${redirect}?state=s&code=ok`,
+    });
+    yield* h.phase("succeeded");
+    assert.strictEqual(h.changed(), 1);
+  }).pipe(Effect.scoped, provide),
 );

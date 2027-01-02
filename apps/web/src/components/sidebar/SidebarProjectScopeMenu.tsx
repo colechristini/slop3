@@ -31,7 +31,7 @@ import { readEnvironmentScope } from "~/state/session";
 import { textDirection } from "~/textDirection";
 import { SidebarEnvironmentFilter } from "./SidebarEnvironmentFilter";
 import { ProjectRowActions } from "../ProjectComboboxRow";
-import { ProjectEnvironmentBadge } from "../ProjectEnvironmentBadge";
+import { ProjectEnvironmentBadge, ProjectOfflineLabel } from "../ProjectEnvironmentBadge";
 import { ProjectFavicon } from "../ProjectFavicon";
 import { isProjectPinShortcut, ProjectPinButton } from "../ProjectPinButton";
 import { openRenameProjectDialog } from "../RenameProjectDialog";
@@ -469,6 +469,7 @@ export function SidebarProjectScopeMenu({
                 >
                   {label}
                 </span>
+                {project?.offline ? <ProjectOfflineLabel /> : null}
                 {project && showProjectEnvironments ? (
                   <ProjectEnvironmentBadge
                     group={project}

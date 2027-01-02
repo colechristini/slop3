@@ -35,6 +35,7 @@ export type ComposerSlashCommand =
   | "clear"
   | "seppuku"
   | "fork"
+  | "captain"
   | "wrapped";
 export type ComposerSubmissionIntent =
   | "foreground"

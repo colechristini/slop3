@@ -34,6 +34,8 @@ import type { ComposerBannerStackItem } from "./ComposerBannerStack";
 import { ENVIRONMENT_RECONNECT_WARNING_GRACE_MS } from "../ChatView.logic";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { Button } from "../ui/button";
+import { Spinner } from "../ui/spinner";
+import { isElectron } from "../../env";
 import { refusedUpdateReason, serverUpdateFailureText } from "@t3tools/client-runtime/state/server";
 import {
   ServerUpdateAction,
@@ -302,6 +304,20 @@ export function useSystemComposerBanners(input: SystemComposerBannersInput) {
           : gt`Sandbox was deleted`,
         description: gt`This chat is read-only because its sandbox no longer exists.`,
         actions: disconnectAction,
+      });
+    } else if (
+      showUnavailableBanner &&
+      isElectron &&
+      unavailableConnection.phase === "connecting" &&
+      activeEnvironment?.entry.target._tag === "PrimaryConnectionTarget"
+    ) {
+      // The desktop's own server on its first connect is still starting.
+      items.push({
+        id: `environment-unavailable:${activeEnvironmentUnavailableState.environmentId}`,
+        variant: "info",
+        group: "environment",
+        icon: <Spinner size="sm" />,
+        title: gt`Connecting to ${{ label: activeEnvironmentUnavailableState.label }}…`,
       });
     } else if (showUnavailableBanner) {
       items.push({

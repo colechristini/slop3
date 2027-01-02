@@ -37,7 +37,7 @@ On web and desktop enable **Settings → Appearance → Thread details → Git a
 
 ## Start, clone, or publish a project
 
-Choose **Add Project** to select a host or paste a Git URL. **New project** initializes a repository under `~/.t3/projects`, or the folder set in **Settings → Threads → New projects** (you can also change it from **New project**). For a local repo without a remote, **Git actions → Publish Repository** adds `origin` and pushes your commits.
+Choose **Add Project** to select a host or paste a Git URL. **New project** initializes a repository in the folder set in **Settings → Threads → New projects** (you can also change it from **New project**). When that is empty, it uses the existing folder set in **Settings → Threads → Projects folder**, or `~/.t3/projects` when that is empty too. For a local repo without a remote, **Git actions → Publish Repository** adds `origin` and pushes your commits.
 
 ## Review turn changes
 

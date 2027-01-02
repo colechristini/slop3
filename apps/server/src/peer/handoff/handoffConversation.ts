@@ -7,6 +7,7 @@ import {
 import {
   isCompactionCommandMessage,
   type OrchestrationV2AppThread,
+  type OrchestrationV2Subagent,
   type OrchestrationV2ThreadHandoff,
   type OrchestrationV2TurnItem,
 } from "@t3tools/contracts/orchestrationV2";
@@ -20,6 +21,7 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
+import { sentMessageFromToolItem } from "@t3tools/shared/toolOutput";
 
 import { importableContext } from "../../orchestration-v2/importedHistory.ts";
 import type * as ThreadManagement from "../../orchestration-v2/ThreadManagementService.ts";
@@ -42,6 +44,10 @@ const MAX_SUBAGENT_REPORTS_CHARS = 150_000;
 const MAX_SUBAGENT_LISTING_CHARS = 190_000;
 
 type HandoffState = OrchestrationV2ThreadHandoff["state"];
+
+/** No turn here took its result, so it is sent on its own: the import must not bring it too. */
+export const isOwed = ({ completionDelivery }: OrchestrationV2Subagent) =>
+  completionDelivery?.state === "claimed";
 
 export const threadNotFoundError = () =>
   new ThreadHandoffError({ reason: "not_found", message: "The thread was not found." });
@@ -133,9 +139,16 @@ export const subagentsOf = Effect.fn("ThreadHandoff.subagentsOf")(function* (
   threads: ThreadManagement.ThreadManagementService["Service"],
   threadId: ThreadId,
 ) {
-  const { subagents } = yield* threads
-    .getThreadRecords(threadId, ["subagents"])
-    .pipe(Effect.orElseSucceed(() => ({ subagents: [] })));
+  const { subagents } = yield* threads.getThreadRecords(threadId, ["subagents"]).pipe(
+    Effect.mapError(
+      (cause) =>
+        new ThreadHandoffError({
+          reason: "failed",
+          message: "The thread's subagents could not be read.",
+          cause,
+        }),
+    ),
+  );
   const listed = yield* Effect.forEach(
     subagents.slice(-MAX_SUBAGENTS_CARRIED),
     (subagent) =>
@@ -179,11 +192,15 @@ export const subagentReports = (
   // Newest first: when there are too many to carry in full, the older ones keep one line.
   for (const { subagent, child, last } of listed.toReversed()) {
     const moved = child?.worktreePath == null ? undefined : work.get(child.worktreePath);
-    const heading = `${(subagent.title ?? child?.title ?? "Subagent").slice(0, 200)} (${subagent.status})`;
+    const owed = isOwed(subagent);
+    const heading = `${(subagent.title ?? child?.title ?? "Subagent").slice(0, 200)} (${owed ? "running" : subagent.status})`;
     const where = checkoutReport(moved);
     const task = subagent.prompt.trim();
     const said =
-      subagent.result?.trim() || last || subagent.progress?.trim() || "It reported nothing.";
+      (!owed && subagent.result?.trim()) ||
+      last ||
+      subagent.progress?.trim() ||
+      "It reported nothing.";
     const section =
       budget > 0
         ? [
@@ -334,22 +351,44 @@ const senderFor = Effect.fnUntraced(function* (
   return sender;
 });
 
+/** What a move reads of the thread: a captain's conversation is in its tool calls. */
+export type HandoffThread = Pick<OrchestrationV2AppThread, "id" | "captain" | "captainEndedAt">;
+
 /** The conversation the thread shows: with what a fork inherits, without what was rewound. */
 const shownMessages = Effect.fn("ThreadHandoff.shownMessages")(function* (
   threads: ThreadManagement.ThreadManagementService["Service"],
-  threadId: ThreadId,
+  { id: threadId, captain, captainEndedAt }: HandoffThread,
   senders: SenderNaming | undefined,
 ) {
   const newestFirst: Array<OrchestratorMcpImportedMessage> = [];
   const titles = new Map<ThreadId, string>();
+  const promotedAtMs = captain == null ? Infinity : Date.parse(captain.promotedAt);
   let beforePosition = Number.POSITIVE_INFINITY;
   while (newestFirst.length < 2_000) {
     const page = yield* threads.getTimelinePage(threadId, {
-      view: "messages",
+      // What a captain told the user sits in its tool calls.
+      view: captain == null && captainEndedAt == null ? "messages" : "activity",
       beforePosition,
       limit: 2_000,
     });
     for (const { item } of page.items.toReversed()) {
+      const startedAt = item.startedAt ?? item.updatedAt;
+      if (item.type === "dynamic_tool" && item.status === "completed") {
+        const text = sentMessageFromToolItem(item);
+        if (text !== undefined)
+          newestFirst.push({
+            role: "assistant",
+            text,
+            createdAt: DateTime.formatIso(startedAt),
+          });
+        continue;
+      }
+      // The user never saw a captain's own text, nor what woke it.
+      if (
+        DateTime.toEpochMillis(startedAt) >= promotedAtMs &&
+        !(item.type === "user_message" && item.createdBy === "user")
+      )
+        continue;
       if (
         (item.type !== "user_message" && item.type !== "assistant_message") ||
         (item.type === "assistant_message" && item.streaming) ||
@@ -364,7 +403,7 @@ const shownMessages = Effect.fn("ThreadHandoff.shownMessages")(function* (
       newestFirst.push({
         role: item.type === "user_message" ? ("user" as const) : ("assistant" as const),
         text: item.text.slice(0, 200_000),
-        createdAt: DateTime.formatIso(item.startedAt ?? item.updatedAt),
+        createdAt: DateTime.formatIso(startedAt),
         ...(context ? { context } : {}),
         ...(sender ? { sender } : {}),
       });
@@ -381,11 +420,11 @@ const shownMessages = Effect.fn("ThreadHandoff.shownMessages")(function* (
  */
 export const handoffConversation = (
   threads: ThreadManagement.ThreadManagementService["Service"],
-  threadId: ThreadId,
+  thread: HandoffThread,
   reports: ReadonlyArray<string>,
   senders?: SenderNaming,
 ) =>
-  shownMessages(threads, threadId, senders).pipe(
+  shownMessages(threads, thread, senders).pipe(
     Effect.zipWith(DateTime.now, (items, now) => (withContext: boolean) => {
       const chunks: Array<OrchestratorMcpImportedMessage> = reports.map((text) => ({
         role: "assistant",
@@ -454,10 +493,10 @@ export const handoffConversation = (
 /** Text-only messages, for a move whose receiving side does not take message context. */
 export const readHandoffConversation = (
   threads: ThreadManagement.ThreadManagementService["Service"],
-  threadId: ThreadId,
+  thread: HandoffThread,
   reports: ReadonlyArray<string>,
 ) =>
-  handoffConversation(threads, threadId, reports).pipe(
+  handoffConversation(threads, thread, reports).pipe(
     Effect.map((messagesFor) => messagesFor(false)),
   );
 

@@ -579,7 +579,7 @@ const RunContextSelector = memo(function RunContextSelector({
         aria-label={panelAriaLabel}
         data-composer-context-control
         data-composer-shortcut={[
-          showMachineMenu && showEnvironmentPicker ? "composer.host" : "",
+          showMachineMenu ? "composer.host" : "",
           showWorkspaceMenu && !envModeLocked ? "composer.workspace" : "",
         ].join(" ")}
       >

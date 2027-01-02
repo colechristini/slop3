@@ -397,7 +397,7 @@ function settingsSections(input: {
             msg({ context: "settings search keyword" })`fallback model`,
             msg({ context: "settings search keyword" })`thread titles`,
             msg({ context: "settings search keyword" })`new projects`,
-            msg("Base folder"),
+            msg("Projects folder"),
             msg({ context: "settings search keyword" })`new project folder`,
             msg({ context: "settings search keyword" })`new repository`,
             msg({ context: "settings search keyword" })`default directory`,

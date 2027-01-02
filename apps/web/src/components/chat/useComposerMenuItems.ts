@@ -85,6 +85,7 @@ const SIDE_COMMAND_DESCRIPTION = msg("Ask a side question in a new side chat");
 const BTW_COMMAND_DESCRIPTION = msg("Same as /side");
 const FORK_COMMAND_DESCRIPTION = msg("Fork from the last response");
 const CLEAR_COMMAND_DESCRIPTION = msg("Start a fresh session; earlier messages stay visible");
+const CAPTAIN_COMMAND_DESCRIPTION = msg("Make this thread a captain that runs other threads");
 const WRAPPED_COMMAND_DESCRIPTION = msg("Open your S3 Code Wrapped 2026");
 const EMPTY_PULL_REQUEST_LIST_TARGETS: ReadonlyArray<EnvironmentQueryTarget<PullRequestListInput>> =
   [];
@@ -104,6 +105,7 @@ export function useComposerMenuItems({
   sideChatDisabledReason,
   freshSessionAvailable,
   deleteThreadAvailable,
+  captainAvailable,
   forkAvailable,
   secretAvailable,
   compactSlashCommandAvailable,
@@ -129,6 +131,7 @@ export function useComposerMenuItems({
   readonly sideChatDisabledReason: string | null;
   readonly freshSessionAvailable: boolean;
   readonly deleteThreadAvailable: boolean;
+  readonly captainAvailable: boolean;
   readonly forkAvailable: boolean;
   readonly secretAvailable: boolean;
   readonly compactSlashCommandAvailable: boolean;
@@ -553,6 +556,17 @@ export function useComposerMenuItems({
                 command: "seppuku",
                 label: "/seppuku",
                 description: gt`Delete this thread`,
+              },
+            ] as const)
+          : []),
+        ...(captainAvailable
+          ? ([
+              {
+                id: "slash:captain",
+                type: "slash-command",
+                command: "captain",
+                label: "/captain",
+                description: messages(CAPTAIN_COMMAND_DESCRIPTION),
               },
             ] as const)
           : []),

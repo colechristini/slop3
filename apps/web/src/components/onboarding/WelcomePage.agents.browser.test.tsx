@@ -495,7 +495,7 @@ it("asks for a redirect URL rather than a code when Codex uses browser callback 
     codex: {
       methods: [
         { id: "chatgpt", name: "ChatGPT account", description: null, type: "agent" },
-        { id: "chatgptBrowser", name: "ChatGPT in browser", description: null, type: "agent" },
+        { id: "chatgpt-browser", name: "Browser sign-in", description: null, type: "agent" },
       ],
       interaction: {
         type: "browser",

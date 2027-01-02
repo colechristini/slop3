@@ -507,7 +507,7 @@ function useEnvironmentOptions(
         platform: platformFromOs(config?.environment.platform.os ?? null),
         machine: resolveEnvironmentMachineKind(config ?? null),
         baseDirectory: config?.settings.addProjectBaseDirectory ?? null,
-        newProjectsRoot: config?.newProjectsRoot ?? null,
+        newProjectsRoot: config?.newProjectDestination ?? config?.newProjectsRoot ?? null,
         newProjectsDirectory: config?.settings.newProjectsDirectory ?? "",
         supportsNewProjectsDirectory:
           config?.environment.capabilities.newProjectsDirectory === true,

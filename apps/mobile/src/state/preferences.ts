@@ -144,6 +144,12 @@ export const sandboxNameScriptAtom = Atom.make((get): SandboxNameScript => {
 export function sandboxDisplayName(name: string): string {
   return displaySandboxName(name, appAtomRegistry.get(sandboxNameScriptAtom));
 }
+export const usageLimitsShowOtherModelsAtom = Atom.make((get) => {
+  const preferences = get(mobilePreferencesAtom);
+  return (
+    AsyncResult.isSuccess(preferences) && preferences.value.usageLimitsShowOtherModels === true
+  );
+});
 
 export function resizeImageAttachmentsFromPreferences(
   preferences: MobilePreferences.Preferences | undefined,

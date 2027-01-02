@@ -497,7 +497,15 @@ describe("useNewThreadHandler", () => {
     } as never);
 
     expect(opened?.draftId).toBe("draft-delayed");
-    expect(testState.draftStore.setDraftThreadContext).not.toHaveBeenCalled();
+    // The dispatching draft keeps its context; only the new draft is seeded.
+    expect(testState.draftStore.setDraftThreadContext).not.toHaveBeenCalledWith(
+      dispatchingDraft.draftId,
+      expect.anything(),
+    );
+    expect(testState.draftStore.setDraftThreadContext).toHaveBeenCalledExactlyOnceWith(
+      "draft-delayed",
+      { captain: false },
+    );
     expect(testState.draftStore.setLogicalProjectDraftThreadId).toHaveBeenCalledWith(
       "remote-project",
       expect.anything(),

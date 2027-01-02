@@ -217,6 +217,7 @@ function environment(environmentId: string, label: string) {
   return {
     environmentId,
     label,
+    displayLabel: label,
     connection: { phase: "connected" },
     serverConfig: {
       settings: {

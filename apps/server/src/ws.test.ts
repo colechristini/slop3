@@ -2226,7 +2226,7 @@ it.effect(
 );
 
 it.effect(
-  "server.subscribeConfig sends resolved newProjectsRoot in snapshot, settingsUpdated, and settingsPatched",
+  "server.subscribeConfig resends the snapshot with the resolved newProjectsRoot when it changes",
   () =>
     Effect.gen(function* () {
       const settings = yield* ServerSettings.ServerSettingsService;
@@ -2325,20 +2325,20 @@ it.effect(
       yield* server.write(0, { _tag: "Ack", requestId });
       yield* Queue.take(settingsSubscribed);
 
+      // The New projects folder is also where new projects go, so a change resends the snapshot.
       yield* settings.updateSettings({ newProjectsDirectory: "~/repos" });
       const updatedEvent = yield* Queue.take(legacyResponses);
-      assert.equal(updatedEvent.type, "settingsUpdated");
-      if (updatedEvent.type !== "settingsUpdated")
-        return yield* Effect.die("Expected settingsUpdated event");
-      assert.equal(updatedEvent.payload.newProjectsRoot, expectedHomeRepos);
+      assert.equal(updatedEvent.type, "snapshot");
+      if (updatedEvent.type !== "snapshot") return yield* Effect.die("Expected snapshot event");
+      assert.equal(updatedEvent.config.newProjectsRoot, expectedHomeRepos);
+      assert.equal(updatedEvent.config.newProjectDestination, expectedHomeRepos);
       yield* server.write(0, { _tag: "Ack", requestId });
 
       yield* settings.updateSettings({ newProjectsDirectory: "" });
       const resetEvent = yield* Queue.take(legacyResponses);
-      assert.equal(resetEvent.type, "settingsUpdated");
-      if (resetEvent.type !== "settingsUpdated")
-        return yield* Effect.die("Expected settingsUpdated event");
-      assert.equal(resetEvent.payload.newProjectsRoot, defaultRoot);
+      assert.equal(resetEvent.type, "snapshot");
+      if (resetEvent.type !== "snapshot") return yield* Effect.die("Expected snapshot event");
+      assert.equal(resetEvent.config.newProjectsRoot, defaultRoot);
       yield* server.write(0, { _tag: "Interrupt", requestId, interruptors: [] });
 
       yield* server.write(0, {
@@ -2364,20 +2364,20 @@ it.effect(
 
       yield* settings.updateSettings({ newProjectsDirectory: "~/repos" });
       const sparseUpdatedEvent = yield* Queue.take(sparseResponses);
-      assert.equal(sparseUpdatedEvent.type, "settingsPatched");
-      if (sparseUpdatedEvent.type !== "settingsPatched") {
-        return yield* Effect.die("Expected settingsPatched event");
+      assert.equal(sparseUpdatedEvent.type, "compactSnapshot");
+      if (sparseUpdatedEvent.type !== "compactSnapshot") {
+        return yield* Effect.die("Expected compactSnapshot event");
       }
-      assert.equal(sparseUpdatedEvent.newProjectsRoot, expectedHomeRepos);
+      assert.equal(sparseUpdatedEvent.config.newProjectsRoot, expectedHomeRepos);
       yield* server.write(0, { _tag: "Ack", requestId: sparseRequestId });
 
       yield* settings.updateSettings({ newProjectsDirectory: "" });
       const sparseResetEvent = yield* Queue.take(sparseResponses);
-      assert.equal(sparseResetEvent.type, "settingsPatched");
-      if (sparseResetEvent.type !== "settingsPatched") {
-        return yield* Effect.die("Expected settingsPatched event");
+      assert.equal(sparseResetEvent.type, "compactSnapshot");
+      if (sparseResetEvent.type !== "compactSnapshot") {
+        return yield* Effect.die("Expected compactSnapshot event");
       }
-      assert.equal(sparseResetEvent.newProjectsRoot, defaultRoot);
+      assert.equal(sparseResetEvent.config.newProjectsRoot, defaultRoot);
       yield* server.write(0, { _tag: "Interrupt", requestId: sparseRequestId, interruptors: [] });
     }).pipe(Effect.provide(Layer.fresh(layerConfigSources))),
 );

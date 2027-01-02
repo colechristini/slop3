@@ -130,6 +130,7 @@ describe("createThreadRowPermissionsAtom", () => {
       canShareWithGuest: false,
       canMoveThreads: false,
       canGroupThreads: false,
+      captainsEnabled: false,
     });
   });
 

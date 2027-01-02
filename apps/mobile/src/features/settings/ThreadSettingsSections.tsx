@@ -22,7 +22,6 @@ import { ScopedSwitchRow } from "../../components/ui/ScopedSwitchRow";
 import { useEnvironments } from "../../state/environments";
 import { mobilePreferencesAtom, saveMobilePreferences } from "../../state/preferences";
 import { useAtomCommand } from "../../state/use-atom-command";
-import { useSavedEnvironmentLabels } from "../../state/use-remote-environment-registry";
 import { PullRequestGlyph } from "../pull-requests/pullRequestGlyphs";
 import { SettingsSection } from "./components/SettingsSection";
 import { SettingsSwitchRow } from "./components/SettingsSwitchRow";
@@ -117,7 +116,10 @@ export function AutoSettleSettingsRows({ page }: { readonly page: ScopedSettings
   const gt = useGT();
   const m = useMessages();
   const { access, availability, projectSelected, targets, write } = page;
-  const displayLabels = useSavedEnvironmentLabels();
+  const { environments } = useEnvironments();
+  const displayLabels = new Map(
+    environments.map((environment) => [environment.environmentId, environment.displayLabel]),
+  );
   const autoSettleKeys = ["sidebarAutoSettleOnMerge", "sidebarAutoSettleAfterDays"] as const;
   const autoSettle = availability(autoSettleKeys);
   const [reference] = autoSettle.targets;

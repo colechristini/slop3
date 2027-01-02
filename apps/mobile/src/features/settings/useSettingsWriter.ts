@@ -10,6 +10,7 @@ import {
   settingsWriteFailure,
 } from "@t3tools/client-runtime/state/scoped-settings-writer";
 import { planEnvironmentPatches } from "@t3tools/client-runtime/state/scoped-server-settings";
+import { catalogEntryDisplayLabel } from "@t3tools/client-runtime/state/sandbox-logic";
 import { useAtomValue } from "@effect/atom-react";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { ServerSettingsPatch } from "@t3tools/contracts/settings";
@@ -20,13 +21,17 @@ import { appAtomRegistry } from "../../state/atom-registry";
 import { environmentPresentations } from "../../state/presentation";
 import { serverEnvironment } from "../../state/server";
 import { readEnvironmentScopeDenied } from "../../state/session";
-import { savedEnvironmentLabelsAtom } from "../../state/use-remote-environment-registry";
+import { sandboxNameScriptAtom } from "../../state/preferences";
 
 const readPresentation = (environmentId: EnvironmentId) =>
   appAtomRegistry.get(environmentPresentations.presentationsAtom).get(environmentId);
 
-const readDisplayLabel = (environmentId: EnvironmentId) =>
-  appAtomRegistry.get(savedEnvironmentLabelsAtom).get(environmentId);
+const readDisplayLabel = (environmentId: EnvironmentId) => {
+  const found = readPresentation(environmentId);
+  return found === undefined
+    ? undefined
+    : catalogEntryDisplayLabel(found.entry, appAtomRegistry.get(sandboxNameScriptAtom));
+};
 
 /** Save failures name a sandbox the way the rest of the app does. */
 const withDisplayLabels = <T extends ScopedSettingsEnvironment>(environments: readonly T[]) =>

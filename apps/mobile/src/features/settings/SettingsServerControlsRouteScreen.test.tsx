@@ -72,6 +72,7 @@ vi.mock("../../state/session", () => ({
 }));
 vi.mock("../../state/server", () => ({
   serverEnvironment: {
+    configValueAtom: () => Atom.make(null),
     updateSettings: {
       label: "update settings",
       run: (_registry: unknown, request: unknown) =>
